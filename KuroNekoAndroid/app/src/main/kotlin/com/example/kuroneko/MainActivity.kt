@@ -277,6 +277,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.post {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('kuroneko:webview_returned'));",
+                    null
+                )
+            }
+        }
+    }
+
     override fun onDestroy() {
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.destroy()

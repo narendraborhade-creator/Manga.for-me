@@ -74,6 +74,63 @@ class AndroidBridge(
     }
 
     @JavascriptInterface
+    fun fetchNetwork(
+        url: String?,
+        method: String? = "GET",
+        referer: String? = "",
+        body: String? = "",
+        contentType: String? = ""
+    ): String {
+        val targetUrl = url?.trim().orEmpty()
+        if (targetUrl.isBlank()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("status", 0)
+                put("cloudflareBlocked", false)
+                put("body", "")
+                put("error", "Empty URL")
+            }.toString()
+        }
+        return runBlocking(Dispatchers.IO) {
+            try {
+                repository.fetchNetworkResponse(
+                    rawUrl = targetUrl,
+                    method = method?.trim().orEmpty().ifBlank { "GET" },
+                    refererHint = referer?.trim().orEmpty(),
+                    bodyStr = body.orEmpty(),
+                    contentType = contentType?.trim().orEmpty()
+                )
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("status", 0)
+                    put("cloudflareBlocked", false)
+                    put("body", "")
+                    put("error", e.message ?: "Native fetch error")
+                }.toString()
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun openWebView(url: String?, title: String?) {
+        val targetUrl = url?.trim().orEmpty()
+        if (!SourceWebViewActivity.isAllowedHttpUrl(targetUrl)) return
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val intent = Intent(context, SourceWebViewActivity::class.java).apply {
+                    putExtra(SourceWebViewActivity.EXTRA_URL, targetUrl)
+                    putExtra(SourceWebViewActivity.EXTRA_TITLE, title?.trim().orEmpty())
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                Toast.makeText(context, "Could not open source browser: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    @JavascriptInterface
     fun fetchImageBase64(imageUrl: String?, referer: String?): String {
         val targetUrl = imageUrl?.trim().orEmpty()
         if (targetUrl.isBlank()) return ""

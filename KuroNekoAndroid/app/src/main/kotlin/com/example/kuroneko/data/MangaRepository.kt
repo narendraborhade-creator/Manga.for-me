@@ -4,9 +4,14 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Base64
+import android.webkit.CookieManager
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -27,7 +32,60 @@ class MangaRepository(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("kuroneko_prefs", Context.MODE_PRIVATE)
 
+    private val webViewUserAgent: String = try {
+        WebSettings.getDefaultUserAgent(context).takeIf { it.isNotBlank() } ?: MODERN_USER_AGENT
+    } catch (_: Exception) {
+        MODERN_USER_AGENT
+    }
+
+    private fun requestUserAgent(url: String): String {
+        val isMangaDex = url.contains("mangadex.org", ignoreCase = true) ||
+            url.contains("mangadex.network", ignoreCase = true)
+        return if (isMangaDex) "KuroNekoMobile/1.0" else webViewUserAgent
+    }
+
+    private val webViewCookieJar = object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            try {
+                val cm = CookieManager.getInstance()
+                val urlStr = url.toString()
+                for (cookie in cookies) {
+                    cm.setCookie(urlStr, cookie.toString())
+                }
+                cm.flush()
+            } catch (_: Exception) {}
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            return try {
+                val cm = CookieManager.getInstance()
+                val rawHeader = cm.getCookie(url.toString()) ?: return emptyList()
+                rawHeader.split(";").mapNotNull { pair ->
+                    val trimmed = pair.trim()
+                    val eqIdx = trimmed.indexOf('=')
+                    if (eqIdx <= 0) return@mapNotNull null
+                    val name = trimmed.substring(0, eqIdx).trim()
+                    val value = trimmed.substring(eqIdx + 1).trim()
+                    try {
+                        Cookie.Builder()
+                            .name(name)
+                            .value(value)
+                            .domain(url.host)
+                            .path("/")
+                            .build()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(webViewCookieJar)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -454,7 +512,7 @@ class MangaRepository(context: Context) {
 
         val minLen = Math.min(qNorm.length, cNorm.length)
         val maxLen = Math.max(qNorm.length, cNorm.length)
-        if (minLen >= 8 && (cNorm.contains(qNorm) || qNorm.contains(cNorm)) && (minLen.toDouble() / maxLen) >= 0.65) {
+        if (minLen >= 8 && (cNorm.contains(qNorm) || qNorm.contains(cNorm)) && (minLen.toDouble() / maxLen) >= 0.72) {
             if ((qLower.contains("beloved") && !cLower.contains("beloved")) || (cLower.contains("beloved") && !qLower.contains("beloved"))) {
                 return false
             }
@@ -472,10 +530,11 @@ class MangaRepository(context: Context) {
 
         val cTokenSet = cTokens.toSet()
         val matchedTokens = qTokens.count { token -> token in cTokenSet }
-        if (qTokens.size <= 2) {
-            return matchedTokens == qTokens.size && cTokens.size <= qTokens.size + 2
+        if (qTokens.size <= 2 || cTokens.size <= 2) {
+            return matchedTokens == qTokens.size && matchedTokens == cTokens.size
         }
-        val threshold = Math.max(2, Math.ceil(qTokens.size * 0.7).toInt())
+        val denom = Math.max(qTokens.size, cTokens.size)
+        val threshold = Math.max(2, Math.ceil(denom * 0.72).toInt())
         return matchedTokens >= threshold
     }
 
@@ -486,7 +545,7 @@ class MangaRepository(context: Context) {
             val url = "https://weebcentral.com/search/data?text=$q"
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .header("User-Agent", webViewUserAgent)
                 .header("Referer", "https://weebcentral.com/")
                 .build()
             httpClient.newCall(request).execute().use { resp ->
@@ -521,7 +580,7 @@ class MangaRepository(context: Context) {
             val searchUrl = "https://mangakatana.com/?search=$q&search_by=book_name"
             val sReq = Request.Builder()
                 .url(searchUrl)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .header("User-Agent", webViewUserAgent)
                 .header("Referer", "https://mangakatana.com/")
                 .build()
             httpClient.newCall(sReq).execute().use { sResp ->
@@ -641,7 +700,7 @@ class MangaRepository(context: Context) {
             val url = "https://weebcentral.com/series/$seriesId/full-chapter-list"
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                .header("User-Agent", webViewUserAgent)
                 .header("Referer", "https://weebcentral.com/")
                 .build()
 
@@ -758,7 +817,7 @@ class MangaRepository(context: Context) {
                     val url = "https://manga18fx.com/manga/$m18Slug/$chSlug"
                     val request = Request.Builder()
                         .url(url)
-                        .header("User-Agent", MODERN_USER_AGENT)
+                        .header("User-Agent", webViewUserAgent)
                         .header("Referer", "https://manga18fx.com/")
                         .build()
                     httpClient.newCall(request).execute().use { resp ->
@@ -811,7 +870,7 @@ class MangaRepository(context: Context) {
                 val url = "https://mangapill.com/chapters/$mpPath"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://mangapill.com/")
                     .build()
 
@@ -892,7 +951,7 @@ class MangaRepository(context: Context) {
                 val url = "https://weebcentral.com/chapters/$wcChapId/images?is_prev=False&current_page=1&reading_style=long_strip"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://weebcentral.com/")
                     .build()
 
@@ -964,7 +1023,7 @@ class MangaRepository(context: Context) {
                 val url = "https://mangakatana.com/manga/$slug/$targetSlug"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://mangakatana.com/")
                     .build()
 
@@ -1036,7 +1095,7 @@ class MangaRepository(context: Context) {
                         val searchUrl = "https://manga18fx.com/search?q=${URLEncoder.encode(candTitle, "UTF-8")}"
                         val sReq = Request.Builder()
                             .url(searchUrl)
-                            .header("User-Agent", MODERN_USER_AGENT)
+                            .header("User-Agent", webViewUserAgent)
                             .header("Referer", "https://manga18fx.com/")
                             .build()
                         httpClient.newCall(sReq).execute().use { sResp ->
@@ -1049,7 +1108,7 @@ class MangaRepository(context: Context) {
                                     val titleFound = cardM.group(2).orEmpty().ifBlank { slugFound.replace("-", " ") }
                                     if (!isAuthenticSeriesMatch(candTitle, titleFound) && !isAuthenticSeriesMatch(requestedTitle, titleFound)) continue
                                     val chUrl = "https://manga18fx.com/manga/$slugFound/chapter-$num"
-                                    val chReq = Request.Builder().url(chUrl).header("User-Agent", MODERN_USER_AGENT).header("Referer", "https://manga18fx.com/").build()
+                                    val chReq = Request.Builder().url(chUrl).header("User-Agent", webViewUserAgent).header("Referer", "https://manga18fx.com/").build()
                                     httpClient.newCall(chReq).execute().use { chResp ->
                                         if (chResp.isSuccessful) {
                                             val chHtml = chResp.body?.string().orEmpty()
@@ -1072,6 +1131,75 @@ class MangaRepository(context: Context) {
                         }
                     } catch (_: Exception) {}
                 }
+                // Strictly check erotica/pornographic MangaDex only — never fall into SFW fallback for 18+ entries
+                val cleanNum = num.replace(Regex("[^0-9.]"), "")
+                for (candTitle in aniMeta.titles.take(2)) {
+                    try {
+                        val mdQ = URLEncoder.encode(candTitle.trim(), "UTF-8")
+                        val mdUrl = "https://api.mangadex.org/manga?title=$mdQ&limit=3&contentRating[]=erotica&contentRating[]=pornographic"
+                        val mdReq = Request.Builder().url(mdUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
+                        httpClient.newCall(mdReq).execute().use { mdResp ->
+                            if (mdResp.isSuccessful) {
+                                val mdJson = JSONObject(mdResp.body?.string().orEmpty())
+                                val dataArr = mdJson.optJSONArray("data")
+                                if (dataArr != null) {
+                                    for (di in 0 until dataArr.length()) {
+                                        val dObj = dataArr.getJSONObject(di)
+                                        val mdTitle = dObj.optJSONObject("attributes")?.optJSONObject("title")?.optString("en").orEmpty()
+                                        if (mdTitle.isNotBlank() && !isAuthenticSeriesMatch(candTitle, mdTitle) && !isAuthenticSeriesMatch(requestedTitle, mdTitle)) {
+                                            continue
+                                        }
+                                        val mdId = dObj.optString("id")
+                                        if (mdId.isNotBlank()) {
+                                            val feedUrl = "https://api.mangadex.org/manga/$mdId/feed?translatedLanguage[]=en&order[chapter]=asc&limit=300&contentRating[]=erotica&contentRating[]=pornographic"
+                                            val feedReq = Request.Builder().url(feedUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
+                                            httpClient.newCall(feedReq).execute().use { feedResp ->
+                                                if (feedResp.isSuccessful) {
+                                                    val chArr = JSONObject(feedResp.body?.string().orEmpty()).optJSONArray("data")
+                                                    if (chArr != null) {
+                                                        var targetMdChId: String? = null
+                                                        for (ci in 0 until chArr.length()) {
+                                                            val chObj = chArr.getJSONObject(ci)
+                                                            val attrs = chObj.optJSONObject("attributes") ?: continue
+                                                            if (attrs.optInt("pages", 0) == 0 || attrs.optString("externalUrl").isNotBlank()) continue
+                                                            val chVal = attrs.optString("chapter").trim()
+                                                            if (chVal == cleanNum || (chVal.toDoubleOrNull() != null && chVal.toDouble() == cleanNum.toDoubleOrNull())) {
+                                                                targetMdChId = chObj.optString("id")
+                                                                break
+                                                            }
+                                                        }
+                                                        if (!targetMdChId.isNullOrBlank()) {
+                                                            val atHomeReq = Request.Builder().url("https://api.mangadex.org/at-home/server/$targetMdChId").header("User-Agent", "KuroNekoMobile/1.0").build()
+                                                            httpClient.newCall(atHomeReq).execute().use { atResp ->
+                                                                if (atResp.isSuccessful) {
+                                                                    val atJson = JSONObject(atResp.body?.string().orEmpty())
+                                                                    val bUrl = atJson.optString("baseUrl")
+                                                                    val chObj = atJson.optJSONObject("chapter")
+                                                                    val hash = chObj?.optString("hash")
+                                                                    val dataArr = chObj?.optJSONArray("data")
+                                                                    val hasData = dataArr != null && dataArr.length() > 0
+                                                                    val folder = if (hasData) "data" else "data-saver"
+                                                                    val files = if (hasData) dataArr else (chObj?.optJSONArray("dataSaver") ?: dataArr)
+                                                                    if (bUrl.isNotBlank() && !hash.isNullOrBlank() && files != null) {
+                                                                        val pageList = (0 until files.length()).map { idx ->
+                                                                            ReaderPage(pageNumber = idx + 1, imageUrl = "$bUrl/$folder/$hash/${files.getString(idx)}")
+                                                                        }
+                                                                        if (pageList.isNotEmpty()) return@withContext pageList
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+                return@withContext emptyList()
             }
         }
 
@@ -1208,7 +1336,7 @@ class MangaRepository(context: Context) {
                 val url = "https://manga18fx.com/manga/$slug"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", MODERN_USER_AGENT)
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://manga18fx.com/")
                     .build()
                 httpClient.newCall(request).execute().use { resp ->
@@ -1258,8 +1386,8 @@ class MangaRepository(context: Context) {
             return ""
         }
 
-        if (mangaId.startsWith("anilist:") && requestedTitle.isBlank()) {
-            val aniMeta = fetchAniListMeta(mangaId, "")
+        if (mangaId.startsWith("anilist:")) {
+            val aniMeta = fetchAniListMeta(mangaId, requestedTitle)
             if (aniMeta.isAdult) {
                 return ""
             }
@@ -1284,7 +1412,7 @@ class MangaRepository(context: Context) {
                 val url = "https://weebcentral.com/series/$wcSeriesId/full-chapter-list"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://weebcentral.com/")
                     .build()
 
@@ -1374,7 +1502,7 @@ class MangaRepository(context: Context) {
                 val url = "https://mangakatana.com/manga/$slug"
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://mangakatana.com/")
                     .build()
 
@@ -1576,14 +1704,11 @@ class MangaRepository(context: Context) {
                 resolveImageReferer(url)
             }
 
-            val isMangaDex = url.contains("mangadex.org", ignoreCase = true) ||
-                url.contains("mangadex.network", ignoreCase = true)
-
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("Referer", referer)
                 .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
-                .header("User-Agent", if (isMangaDex) "KuroNekoMobile/1.0" else MODERN_USER_AGENT)
+                .header("User-Agent", requestUserAgent(url))
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful || response.body == null) return null
@@ -1626,6 +1751,84 @@ class MangaRepository(context: Context) {
         }
     }
 
+    private fun isCloudflareBlocked(status: Int, body: String): Boolean {
+        val lower = body.lowercase()
+        val hasChallengeMarker =
+            lower.contains("/cdn-cgi/challenge-platform") ||
+            lower.contains("cf_chl_opt") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("enable javascript and cookies to continue") ||
+            lower.contains("checking your browser before accessing") ||
+            lower.contains("verify you are human") ||
+            lower.contains("attention required! | cloudflare") ||
+            Pattern.compile("<title>\\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser)", Pattern.CASE_INSENSITIVE).matcher(body).find()
+        if (hasChallengeMarker) return true
+        return (status == 403 || status == 503 || status == 429) && body.length < 24000
+    }
+
+    fun fetchNetworkResponse(
+        rawUrl: String,
+        method: String = "GET",
+        refererHint: String = "",
+        bodyStr: String = "",
+        contentType: String = ""
+    ): String {
+        val trimmed = rawUrl.trim()
+        val result = JSONObject()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            result.put("ok", false)
+            result.put("status", 0)
+            result.put("cloudflareBlocked", false)
+            result.put("body", "")
+            result.put("error", "Invalid URL scheme")
+            return result.toString()
+        }
+
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(trimmed)
+                .header("User-Agent", requestUserAgent(trimmed))
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,image/webp,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+
+            val effectiveReferer = refererHint.ifBlank { extractOrigin(trimmed) }
+            if (effectiveReferer.isNotBlank()) {
+                reqBuilder.header("Referer", effectiveReferer)
+            }
+
+            if (method.equals("POST", ignoreCase = true)) {
+                val media = (contentType.ifBlank { "application/x-www-form-urlencoded; charset=utf-8" }).toMediaTypeOrNull()
+                reqBuilder.post(bodyStr.toRequestBody(media))
+            }
+
+            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val status = response.code
+                val respBody = response.body?.string().orEmpty()
+                val blocked = isCloudflareBlocked(status, respBody)
+                result.put("ok", response.isSuccessful && !blocked)
+                result.put("status", status)
+                result.put("finalUrl", response.request.url.toString())
+                result.put("cloudflareBlocked", blocked)
+                result.put("body", respBody)
+                if (blocked) {
+                    result.put("error", "Cloudflare verification required (HTTP $status)")
+                } else if (!response.isSuccessful) {
+                    result.put("error", "HTTP $status")
+                }
+                result.toString()
+            }
+        } catch (e: Exception) {
+            result.put("ok", false)
+            result.put("status", 0)
+            result.put("cloudflareBlocked", false)
+            result.put("body", "")
+            result.put("error", e.message ?: "Network error")
+            result.toString()
+        }
+    }
+
     fun fetchHtmlDirect(url: String): String {
         val trimmed = url.trim()
         if (!trimmed.startsWith("http://", ignoreCase = true) &&
@@ -1636,7 +1839,7 @@ class MangaRepository(context: Context) {
         return try {
             val reqBuilder = Request.Builder()
                 .url(trimmed)
-                .header("User-Agent", MODERN_USER_AGENT)
+                .header("User-Agent", requestUserAgent(trimmed))
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
 
@@ -1646,8 +1849,9 @@ class MangaRepository(context: Context) {
             }
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                if (response.isSuccessful) {
-                    response.body?.string().orEmpty()
+                val body = response.body?.string().orEmpty()
+                if (response.isSuccessful && !isCloudflareBlocked(response.code, body)) {
+                    body
                 } else {
                     ""
                 }
