@@ -3,6 +3,14 @@
  * Connects to the integrated complete manga provider with automatic fallback protection
  */
 
+import {
+  parseNsfwGalleryOrInertiaDetails,
+  parseNsfwSpecialChapterImages,
+  extractEHentaiPageLinks,
+  extractEHentaiReaderImg,
+  extractBestImgUrlFromTag
+} from '../../server/nsfwParsers.js';
+
 export const FALLBACK_MANGA_CATALOG = [
   // --- TOP GLOBAL MANHWA & WEBSERIES ---
   {
@@ -1323,7 +1331,7 @@ export function getReliableCoverUrl(title, currentUrl, options = {}) {
       !isKnownBrokenUrl(unwrapped)
     ) {
       validCurrent = currentUrl;
-      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|manhwa18|hentai|imhentai|asmhentai|bato|wp-content/i.test(unwrapped);
+      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|pornwa|manhwa18|hentaifox|nhentaimg|supercdn\.site|ehgt\.org|hath\.network|hentai|imhentai|asmhentai|bato|wp-content/i.test(unwrapped);
       if (isNsfw || hasExternalNsfwHost) {
         if (typeof window !== 'undefined' && (window.location.hostname.includes('github.io') || !getApiBaseUrl())) {
           return unwrapped;
@@ -2094,6 +2102,11 @@ export async function fetchGenericExtensionDetails(mangaId) {
     }
     const html = page.html;
 
+    const specialGalleryOrInertia = parseNsfwGalleryOrInertiaDetails(html, targetUrl, mangaId);
+    if (specialGalleryOrInertia && Array.isArray(specialGalleryOrInertia.chapters) && specialGalleryOrInertia.chapters.length > 0) {
+      return specialGalleryOrInertia;
+    }
+
     const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
     const ogTitleMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
       || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
@@ -2107,6 +2120,7 @@ export async function fetchGenericExtensionDetails(mangaId) {
 
     const coverMatch = html.match(/<div class="summary_image"[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i)
       || html.match(/<div class="thumb"[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i)
+      || html.match(/\bdata-bg=["']([^"']+)["']/i)
       || html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
       || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
     const resolvedCover = coverMatch ? resolveExtUrl(coverMatch[1], targetUrl) : '';
@@ -3173,18 +3187,22 @@ export function isBlockedChallengeHtml(html, status = 200) {
   if (!html || typeof html !== 'string') {
     return s === 403 || s === 503 || s === 429;
   }
-  const lower = html.toLowerCase();
-  const hasStrongChallenge =
-    /<title>\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser)/i.test(html) ||
-    lower.includes('/cdn-cgi/challenge-platform') ||
-    lower.includes('cf_chl_opt') ||
-    lower.includes('cf-browser-verification') ||
-    lower.includes('enable javascript and cookies to continue') ||
-    lower.includes('checking your browser before accessing') ||
-    lower.includes('verify you are human') ||
-    lower.includes('attention required! | cloudflare');
+  const head = html.slice(0, 6000).toLowerCase();
+  const hasStrongTitle =
+    /<title>\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser|cloudflare)/i.test(head);
+  if (hasStrongTitle) return true;
 
-  if (hasStrongChallenge) return true;
+  const hasInterstitialMarker =
+    head.includes('cf-browser-verification') ||
+    head.includes('window._cf_chl_opt') ||
+    head.includes('enable javascript and cookies to continue') ||
+    head.includes('checking your browser before accessing') ||
+    head.includes('verify you are human') ||
+    head.includes('attention required! | cloudflare');
+
+  if (hasInterstitialMarker && (s === 403 || s === 503 || s === 429 || html.length < 24000)) {
+    return true;
+  }
   if ((s === 403 || s === 503 || s === 429) && html.length < 24000) return true;
   return false;
 }
@@ -3284,38 +3302,33 @@ export async function fetchClientPage(targetUrl, options = {}) {
   }
 
   if (method.toUpperCase() === 'GET') {
-    // 2. allorigins raw
+    const proxyUrls = [
+      { url: `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`, jsonWrap: false },
+      { url: `https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`, jsonWrap: true },
+      { url: `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`, jsonWrap: false },
+    ];
     try {
-      const res = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`, { signal: AbortSignal.timeout(3500) });
-      const text = await res.text();
-      if (res.ok && text && text.length > 200 && !isBlockedChallengeHtml(text, res.status)) {
-        return { ok: true, status: res.status, text, html: text, finalUrl: targetUrl, cloudflareBlocked: false };
-      }
-      if (isBlockedChallengeHtml(text, res.status)) noteBlocked(res.status, 'Cloudflare verification required');
-    } catch {}
-
-    // 3. allorigins get JSON wrapper
-    try {
-      const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`, { signal: AbortSignal.timeout(3500) });
-      if (res.ok) {
-        const json = await res.json();
-        const contents = json?.contents || '';
-        const httpCode = Number(json?.status?.http_code || res.status);
+      const winner = await Promise.any(proxyUrls.map(async ({ url: pUrl, jsonWrap }) => {
+        const res = await fetch(pUrl, { signal: AbortSignal.timeout(4500) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        let contents = '';
+        let httpCode = res.status;
+        if (jsonWrap) {
+          const json = await res.json();
+          contents = json?.contents || '';
+          httpCode = Number(json?.status?.http_code || res.status);
+        } else {
+          contents = await res.text();
+        }
         if (contents && contents.length > 200 && !isBlockedChallengeHtml(contents, httpCode)) {
           return { ok: true, status: httpCode || 200, text: contents, html: contents, finalUrl: targetUrl, cloudflareBlocked: false };
         }
-        if (isBlockedChallengeHtml(contents, httpCode)) noteBlocked(httpCode || 403, 'Cloudflare verification required');
-      }
-    } catch {}
-
-    // 4. codetabs proxy
-    try {
-      const res = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`, { signal: AbortSignal.timeout(3500) });
-      const text = await res.text();
-      if (res.ok && text && text.length > 200 && !isBlockedChallengeHtml(text, res.status)) {
-        return { ok: true, status: res.status, text, html: text, finalUrl: targetUrl, cloudflareBlocked: false };
-      }
-      if (isBlockedChallengeHtml(text, res.status)) noteBlocked(res.status, 'Cloudflare verification required');
+        if (isBlockedChallengeHtml(contents, httpCode)) {
+          noteBlocked(httpCode || 403, 'Cloudflare verification required');
+        }
+        throw new Error('Blocked or empty proxy body');
+      }));
+      if (winner) return winner;
     } catch {}
   }
 
@@ -3451,6 +3464,45 @@ async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
     }
     const html = page.html;
 
+    // 0a. E-Hentai gallery reader resolution (/g/<gid>/<token>/ -> /s/<ptoken>/<gid>-<p>)
+    if (/e-hentai\.org\/g\/\d+/i.test(targetUrl)) {
+      const sLinks = extractEHentaiPageLinks(html).slice(0, 36);
+      if (sLinks.length > 0) {
+        const resolved = new Array(sLinks.length).fill(null);
+        for (let i = 0; i < sLinks.length; i += 5) {
+          await Promise.allSettled(sLinks.slice(i, i + 5).map(async (sUrl, off) => {
+            try {
+              const pRes = await fetchClientPage(sUrl, { referer: targetUrl, timeoutMs: 6000 });
+              if (pRes.ok && pRes.html) {
+                const imgUrl = extractEHentaiReaderImg(pRes.html);
+                if (imgUrl) resolved[i + off] = imgUrl;
+              }
+            } catch {}
+          }));
+        }
+        const ehImages = resolved.filter(Boolean);
+        if (ehImages.length > 0) {
+          const pages = ehImages.map((imgUrl, idx) => ({
+            pageNumber: idx + 1,
+            url: baseUrl ? `${baseUrl}/api/image-proxy?url=${encodeURIComponent(imgUrl)}` : imgUrl,
+            originalUrl: imgUrl,
+          }));
+          return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
+        }
+      }
+    }
+
+    // 0b. Specialized gallery & Inertia readers (Manhwa18.net, HentaiFox, AsmHentai, nhentai.to, nhentai.xxx)
+    const specialImages = parseNsfwSpecialChapterImages(html, targetUrl);
+    if (specialImages.length > 0) {
+      const pages = specialImages.map((imgUrl, idx) => ({
+        pageNumber: idx + 1,
+        url: baseUrl ? `${baseUrl}/api/image-proxy?url=${encodeURIComponent(imgUrl)}` : imgUrl,
+        originalUrl: imgUrl,
+      }));
+      return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
+    }
+
     const rawImages = [];
     const seen = new Set();
     const pushImg = (src) => {
@@ -3464,9 +3516,11 @@ async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
         lower.includes('banner') ||
         lower.includes('spinner') ||
         lower.includes('loading') ||
+        lower.includes('search-loading') ||
         lower.includes('1x1') ||
         lower.includes('/themes/') ||
-        lower.includes('gravatar.com')
+        lower.includes('gravatar.com') ||
+        /\/images\/manhwa18\.png$/i.test(lower)
       ) {
         return;
       }
@@ -3491,10 +3545,8 @@ async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
       const scanHtml = containerMatch ? (containerMatch[1] || containerMatch[2] || html) : html;
 
       for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
-        const tag = m[0];
-        const attrMatch = tag.match(/\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=["']([^"']+)["']/i);
-        if (!attrMatch) continue;
-        const src = attrMatch[1];
+        const src = extractBestImgUrlFromTag(m[0], targetUrl);
+        if (!src) continue;
         const looksLikePage = /\.(?:jpg|jpeg|png|webp|avif)/i.test(src)
           || /\/(?:chapter|galleries|manga|comic|webtoon|uploads|media|cdn|images)\//i.test(src);
         if (containerMatch || looksLikePage) {

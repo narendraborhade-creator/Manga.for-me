@@ -54,6 +54,7 @@ import {
   setNsfwAllowed
 } from '../services/extensionManager';
 import { triggerFileDownload } from '../services/downloadManager';
+import { getApiBaseUrl } from '../services/mangaApi';
 import MangaCard from './MangaCard';
 
 function extractDomain(url) {
@@ -247,12 +248,17 @@ export default function ExtensionsView({
     }
   }, [initialSubTab, initialNsfwQuery, launchKey, handleExecuteNsfwSearch]);
 
-  // Load 18+ NSFW Popular or Latest Feed
+  // Load 18+ NSFW Popular or Latest Feed progressively across all enabled sources
   const handleLoadNsfwFeed = useCallback(async (mode = 'popular') => {
     setLoadingNsfwFeed(true);
     setNsfwFeedMode(mode);
     try {
-      const list = mode === 'latest' ? await fetchNsfwLatest() : await fetchNsfwPopular();
+      const onBatch = (partial) => {
+        if (Array.isArray(partial) && partial.length > 0) {
+          setNsfwPopularList(partial);
+        }
+      };
+      const list = mode === 'latest' ? await fetchNsfwLatest(onBatch) : await fetchNsfwPopular(onBatch);
       setNsfwPopularList(list);
     } finally {
       setLoadingNsfwFeed(false);
@@ -1432,6 +1438,12 @@ export default function ExtensionsView({
                 </div>
               </div>
             </div>
+
+            {typeof window !== 'undefined' && window.location.hostname.includes('github.io') && !window.AndroidBridge?.fetchNetwork && !getApiBaseUrl() && (
+              <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono text-amber-200">
+                Static GitHub Pages restricts direct browser requests to adult sites without CORS headers. Install the KuroNeko Android APK or set a Netlify/Node backend URL in More → Settings for full 10+ source search.
+              </div>
+            )}
 
             {filteredNsfwSources.length === 0 ? (
               <div className="py-6 text-center text-xs text-slate-400 font-mono">

@@ -235,13 +235,33 @@ export default function MangaDetailModal({
         manga?.isNsfw ||
         initialMangaRef.current?.isNsfw ||
         manga?.contentWarning === 'CONTENT_WARNING_NSFW' ||
-        /^(m18|ext):/i.test(String(activeMangaId || ''))
+        /^(m18|manga18|manga18fx|toonily|ext):/i.test(String(activeMangaId || ''))
       );
+      const streamed = [];
+      const seenStream = new Set();
+      const onMatchStream = (_srcName, list) => {
+        if (!Array.isArray(list) || list.length === 0 || !isMountedRef.current) return;
+        let added = false;
+        for (const item of list) {
+          if (!item || !item.id || item.id === activeMangaId || seenStream.has(item.id)) continue;
+          seenStream.add(item.id);
+          streamed.push(item);
+          added = true;
+        }
+        if (added) setMigrateMatches([...streamed].slice(0, 80));
+      };
       const matches = isNsfwSeries
-        ? await searchNsfwSources(baseTitle)
-        : await searchAllInstalledSources(baseTitle);
+        ? await searchNsfwSources(baseTitle, onMatchStream)
+        : await searchAllInstalledSources(baseTitle, onMatchStream);
       if (isMountedRef.current) {
-        setMigrateMatches((matches || []).filter(m => m && m.id && m.id !== activeMangaId).slice(0, 30));
+        const finalMerged = [...streamed];
+        for (const m of (matches || [])) {
+          if (m && m.id && m.id !== activeMangaId && !seenStream.has(m.id)) {
+            seenStream.add(m.id);
+            finalMerged.push(m);
+          }
+        }
+        setMigrateMatches(finalMerged.slice(0, 80));
       }
     } catch {
       if (isMountedRef.current) setMigrateMatches([]);
@@ -303,7 +323,7 @@ export default function MangaDetailModal({
               : (preview?.sourceName || data.sourceName || 'Source'),
             homeUrl: data.homeUrl || preview?.homeUrl || '',
             mangaUrl: data.mangaUrl || preview?.mangaUrl || '',
-            isNsfw: Boolean(data.isNsfw || preview?.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW' || /^(m18|ext):/i.test(String(currentId))),
+            isNsfw: Boolean(data.isNsfw || preview?.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW' || /^(m18|manga18|manga18fx|toonily|ext):/i.test(String(currentId))),
           };
           setManga(mergedData);
           if (mergedData.chapters && Array.isArray(mergedData.chapters) && mergedData.chapters.length > 0) {
@@ -897,6 +917,16 @@ export default function MangaDetailModal({
                           isBookmarked ? 'text-rose-400 fill-rose-400' : 'text-slate-400'
                         }`} />
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleOpenMigratePicker()}
+                        className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-cyan-500/30 hover:border-cyan-400/60 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                        title="Search this title across all enabled sources"
+                      >
+                        <ArrowRightLeft className="w-4 h-4 text-cyan-400" />
+                        <span>Switch Source</span>
+                      </button>
                     </div>
                   </div>
                 </div>
