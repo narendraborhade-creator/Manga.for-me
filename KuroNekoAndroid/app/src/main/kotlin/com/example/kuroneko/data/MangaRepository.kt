@@ -651,7 +651,7 @@ class MangaRepository(context: Context) {
         fetchAniListMeta(mangaId, title).titles.take(3)
 
     private fun resolveWeebCentralSeries(mangaId: String, requestedTitle: String): String? {
-        if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") || mangaId.startsWith("ext:") || mangaId.startsWith("md:") || mangaId.startsWith("anilist:")) {
+        if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") || mangaId.startsWith("toonily:") || mangaId.startsWith("ext:") || mangaId.startsWith("md:") || mangaId.startsWith("anilist:")) {
             return null
         }
         val cleanMid = mangaId.replace(Regex("^(wc:|wc_)"), "").trim()
@@ -736,7 +736,7 @@ class MangaRepository(context: Context) {
     }
 
     private fun resolveKatanaSlug(mangaId: String, requestedTitle: String): String? {
-        if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") || mangaId.startsWith("ext:") || mangaId.startsWith("md:") || mangaId.startsWith("anilist:")) {
+        if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") || mangaId.startsWith("toonily:") || mangaId.startsWith("ext:") || mangaId.startsWith("md:") || mangaId.startsWith("anilist:")) {
             return null
         }
         val direct = slugMap[mangaId]
@@ -803,8 +803,33 @@ class MangaRepository(context: Context) {
         }
 
         val isExplicitNsfw = mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") ||
-            mangaId.startsWith("ext:") || chapterId.startsWith("m18_ch:") ||
-            chapterId.startsWith("ext_ch:")
+            mangaId.startsWith("toonily:") || chapterId.startsWith("toonily_ch:") ||
+            chapterId.startsWith("toonily:") || mangaId.startsWith("ext:") ||
+            chapterId.startsWith("m18_ch:") || chapterId.startsWith("ext_ch:")
+
+        // 0a. Toonily direct adult chapter resolution (handled before any SFW fallback)
+        if (chapterId.startsWith("toonily_ch:") || chapterId.startsWith("toonily:") || mangaId.startsWith("toonily:")) {
+            try {
+                val targetUrl = resolveToonilyChapterUrl(chapterId, mangaId, num)
+                if (targetUrl.isNotBlank()) {
+                    ensureToonilyMatureCookie(targetUrl)
+                    val request = Request.Builder()
+                        .url(targetUrl)
+                        .header("User-Agent", webViewUserAgent)
+                        .header("Referer", "https://toonily.com/")
+                        .build()
+                    httpClient.newCall(request).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val html = resp.body?.string().orEmpty()
+                            val pageList = extractToonilyReaderImages(html, targetUrl)
+                            if (pageList.isNotEmpty()) {
+                                return@withContext pageList
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
 
         // 0. Manga18fx direct adult chapter resolution (handled before any SFW fallback)
         if (chapterId.startsWith("m18_ch:") || chapterId.startsWith("m18:") || mangaId.startsWith("m18:") || mangaId.startsWith("manga18:")) {
@@ -1329,6 +1354,103 @@ class MangaRepository(context: Context) {
             return ""
         }
 
+        // 0a. Toonily direct adult details (WordPress Madara + ajax/chapters fallback)
+        if (mangaId.startsWith("toonily:")) {
+            try {
+                val url = resolveToonilySeriesUrl(mangaId)
+                if (url.isNotBlank()) {
+                    ensureToonilyMatureCookie(url)
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", webViewUserAgent)
+                        .header("Referer", "https://toonily.com/")
+                        .build()
+                    httpClient.newCall(request).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val html = resp.body?.string().orEmpty()
+                            if (!isCloudflareBlocked(resp.code, html)) {
+                                val token = mangaId.removePrefix("toonily:").trim('/')
+                                val titleMatcher = Pattern.compile("<div[^>]+class=[\"'][^\"']*post-title[^\"']*[\"'][^>]*>[\\s\\S]*?<h1[^>]*>([\\s\\S]*?)</h1>", Pattern.CASE_INSENSITIVE).matcher(html)
+                                val h1Matcher = Pattern.compile("<h1[^>]*>([\\s\\S]*?)</h1>", Pattern.CASE_INSENSITIVE).matcher(html)
+                                val rawTitle = when {
+                                    titleMatcher.find() -> titleMatcher.group(1)
+                                    h1Matcher.find() -> h1Matcher.group(1)
+                                    else -> requestedTitle
+                                }.orEmpty().replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                                val title = rawTitle.replace(Regex("\\s*[|\\-–]\\s*Toonily.*$", RegexOption.IGNORE_CASE), "").ifBlank { token }
+
+                                val coverMatcher = Pattern.compile("<div[^>]+class=[\"'][^\"']*summary_image[^\"']*[\"'][^>]*>[\\s\\S]*?<img[^>]+(?:data-src|data-lazy-src|data-original|src)=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(html)
+                                var coverUrl = if (coverMatcher.find()) coverMatcher.group(1).orEmpty().trim() else ""
+                                if (coverUrl.startsWith("//")) coverUrl = "https:$coverUrl"
+
+                                val chaptersArr = extractToonilyChaptersJson(html, url, token)
+                                if (chaptersArr.length() == 0) {
+                                    // Try WP Madara /ajax/chapters/
+                                    try {
+                                        val ajaxReq = Request.Builder()
+                                            .url("${url.trimEnd('/')}/ajax/chapters/")
+                                            .post("".toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaTypeOrNull()))
+                                            .header("User-Agent", webViewUserAgent)
+                                            .header("Referer", url)
+                                            .header("X-Requested-With", "XMLHttpRequest")
+                                            .build()
+                                        httpClient.newCall(ajaxReq).execute().use { ajaxResp ->
+                                            if (ajaxResp.isSuccessful) {
+                                                val ajaxHtml = ajaxResp.body?.string().orEmpty()
+                                                val extra = extractToonilyChaptersJson(ajaxHtml, url, token)
+                                                for (i in 0 until extra.length()) chaptersArr.put(extra.getJSONObject(i))
+                                            }
+                                        }
+                                    } catch (_: Exception) {}
+                                }
+                                if (chaptersArr.length() == 0) {
+                                    // Try /wp-admin/admin-ajax.php with postId
+                                    val postIdMatch = Regex("manga-chapters-holder[\"'][^>]+data-id=[\"'](\\d+)[\"']|\\bpostid-(\\d+)\\b", RegexOption.IGNORE_CASE).find(html)
+                                    val postId = postIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }.orEmpty()
+                                    if (postId.isNotBlank()) {
+                                        try {
+                                            val adminReq = Request.Builder()
+                                                .url("https://toonily.com/wp-admin/admin-ajax.php")
+                                                .post("action=manga_get_chapters&manga=$postId".toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaTypeOrNull()))
+                                                .header("User-Agent", webViewUserAgent)
+                                                .header("Referer", url)
+                                                .header("X-Requested-With", "XMLHttpRequest")
+                                                .build()
+                                            httpClient.newCall(adminReq).execute().use { adminResp ->
+                                                if (adminResp.isSuccessful) {
+                                                    val adminHtml = adminResp.body?.string().orEmpty()
+                                                    val extra = extractToonilyChaptersJson(adminHtml, url, token)
+                                                    for (i in 0 until extra.length()) chaptersArr.put(extra.getJSONObject(i))
+                                                }
+                                            }
+                                        } catch (_: Exception) {}
+                                    }
+                                }
+
+                                if (chaptersArr.length() > 0) {
+                                    val resObj = JSONObject()
+                                    resObj.put("id", mangaId)
+                                    resObj.put("title", title)
+                                    resObj.put("englishTitle", title)
+                                    if (coverUrl.isNotBlank()) resObj.put("coverUrl", coverUrl)
+                                    resObj.put("sourceName", "Toonily")
+                                    resObj.put("homeUrl", "https://toonily.com")
+                                    resObj.put("mangaUrl", url)
+                                    resObj.put("chapters", chaptersArr)
+                                    resObj.put("totalChapters", chaptersArr.length())
+                                    resObj.put("latestChapter", chaptersArr.getJSONObject(0).optString("chapter"))
+                                    resObj.put("contentWarning", "CONTENT_WARNING_NSFW")
+                                    resObj.put("isNsfw", true)
+                                    return resObj.toString()
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            return ""
+        }
+
         // 0. Manga18fx direct adult details
         if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:")) {
             val slug = mangaId.replace(Regex("^(m18:|manga18:|manga18fx:)"), "").trimEnd('/').trim()
@@ -1622,7 +1744,8 @@ class MangaRepository(context: Context) {
                 url.contains("chapmanganato.com", ignoreCase = true) ||
                 url.contains("mangakakalot.com", ignoreCase = true) -> "https://www.kakamanga.com/"
             url.contains("nhentai", ignoreCase = true) -> "https://nhentai.net/"
-            url.contains("toonily", ignoreCase = true) -> "https://toonily.com/"
+            url.contains("toonily", ignoreCase = true) ||
+                url.contains("tnlycdn", ignoreCase = true) -> "https://toonily.com/"
             url.contains("hiperdex", ignoreCase = true) -> "https://hiperdex.com/"
             url.contains("manhwa18.cc", ignoreCase = true) -> "https://manhwa18.cc/"
             url.contains("manhwa18.net", ignoreCase = true) -> "https://manhwa18.net/"
@@ -1787,6 +1910,7 @@ class MangaRepository(context: Context) {
         }
 
         return try {
+            ensureToonilyMatureCookie(trimmed)
             val reqBuilder = Request.Builder()
                 .url(trimmed)
                 .header("User-Agent", requestUserAgent(trimmed))
@@ -1837,6 +1961,7 @@ class MangaRepository(context: Context) {
             return ""
         }
         return try {
+            ensureToonilyMatureCookie(trimmed)
             val reqBuilder = Request.Builder()
                 .url(trimmed)
                 .header("User-Agent", requestUserAgent(trimmed))
@@ -1904,6 +2029,104 @@ class MangaRepository(context: Context) {
             headers,
             ByteArrayInputStream(payload.bytes)
         )
+    }
+
+    private fun ensureToonilyMatureCookie(url: String) {
+        if (!url.contains("toonily.com", ignoreCase = true)) return
+        try {
+            val cm = CookieManager.getInstance()
+            val existing = cm.getCookie("https://toonily.com").orEmpty()
+            if (!existing.contains("toonily-mature=")) {
+                cm.setCookie("https://toonily.com", "toonily-mature=1; path=/")
+                cm.flush()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun resolveToonilySeriesUrl(mangaIdOrUrl: String): String {
+        val raw = mangaIdOrUrl.trim()
+        if (raw.isBlank()) return ""
+        if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) return raw
+        val cleaned = raw.replace(Regex("^toonily:", RegexOption.IGNORE_CASE), "").trim('/')
+        return when {
+            cleaned.startsWith("serie~") -> "https://toonily.com/serie/${cleaned.removePrefix("serie~")}/"
+            cleaned.startsWith("manga~") -> "https://toonily.com/manga/${cleaned.removePrefix("manga~")}/"
+            cleaned.startsWith("serie/") || cleaned.startsWith("manga/") || cleaned.startsWith("webtoon/") -> "https://toonily.com/$cleaned/"
+            else -> "https://toonily.com/webtoon/$cleaned/"
+        }
+    }
+
+    private fun resolveToonilyChapterUrl(chapterIdOrUrl: String, mangaId: String, chNum: String): String {
+        val cid = chapterIdOrUrl.trim()
+        if (cid.startsWith("http://", true) || cid.startsWith("https://", true)) return cid
+        if (cid.startsWith("toonily_ch:", true)) {
+            val parts = cid.replace(Regex("^toonily_ch:", RegexOption.IGNORE_CASE), "").split(":")
+            val seriesTok = parts.getOrNull(0).orEmpty()
+            val chSlug = parts.drop(1).joinToString(":").ifBlank { "chapter-$chNum" }
+            val seriesBase = resolveToonilySeriesUrl(seriesTok.ifBlank { mangaId }).trimEnd('/')
+            return if (seriesBase.isNotBlank()) "$seriesBase/${chSlug.trim('/')}/" else ""
+        }
+        val seriesBase = resolveToonilySeriesUrl(mangaId).trimEnd('/')
+        return if (seriesBase.isNotBlank()) "$seriesBase/chapter-$chNum/" else ""
+    }
+
+    private fun extractToonilyChaptersJson(sourceHtml: String, seriesUrl: String, token: String): JSONArray {
+        val chaptersArr = JSONArray()
+        if (sourceHtml.isBlank()) return chaptersArr
+        val refMatch = Regex("/(webtoon|serie|manga)/([^/?#]+)", RegexOption.IGNORE_CASE).find(seriesUrl)
+        val effSlug = (refMatch?.groupValues?.getOrNull(2) ?: token.removePrefix("serie~").removePrefix("manga~")).lowercase()
+        val scopeMatch = Pattern.compile("<ul[^>]+class=[\"'][^\"']*main\\s+version-chap[^\"']*[\"'][^>]*>([\\s\\S]*?)</ul>|<div[^>]+class=[\"'][^\"']*listing-chapters_wrap[^\"']*[\"'][^>]*>([\\s\\S]*?)</div>", Pattern.CASE_INSENSITIVE).matcher(sourceHtml)
+        val scanHtml = if (scopeMatch.find()) (scopeMatch.group(1) ?: scopeMatch.group(2) ?: sourceHtml) else sourceHtml
+        val linkMatcher = Pattern.compile("<a\\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]{0,400}?)</a>", Pattern.CASE_INSENSITIVE).matcher(scanHtml)
+        val seen = mutableSetOf<String>()
+        while (linkMatcher.find()) {
+            val href = linkMatcher.group(1).orEmpty().trim()
+            val urlMatch = Regex("/(?:webtoon|serie|manga)/([^/?#]+)/([^/?#]+)", RegexOption.IGNORE_CASE).find(href) ?: continue
+            if (effSlug.isNotBlank() && !urlMatch.groupValues[1].equals(effSlug, ignoreCase = true)) continue
+            val chSlug = urlMatch.groupValues[2]
+            if (!Regex("(?:chapter|ch|ep|prologue|season|\\d)", RegexOption.IGNORE_CASE).containsMatchIn(chSlug)) continue
+            if (!seen.add(chSlug)) continue
+            val rawText = linkMatcher.group(2)?.replace(Regex("<[^>]+>"), " ")?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            val cNum = Regex("(?:chapter|ch\\.?|ep\\.?)\\s*([0-9]+(?:\\.[0-9]+)?)", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
+                ?: Regex("([0-9]+(?:\\.[0-9]+)?)").find(chSlug)?.groupValues?.get(1)
+                ?: (chaptersArr.length() + 1).toString()
+            val obj = JSONObject()
+            obj.put("id", "toonily_ch:$token:$chSlug")
+            obj.put("chapter", cNum)
+            obj.put("title", if (rawText.isNotBlank() && !rawText.matches(Regex("^chapter\\s+\\d+(?:\\.\\d+)?$", RegexOption.IGNORE_CASE))) rawText else "Chapter $cNum")
+            chaptersArr.put(obj)
+        }
+        return chaptersArr
+    }
+
+    private fun extractToonilyReaderImages(html: String, baseUrl: String): List<ReaderPage> {
+        if (html.isBlank()) return emptyList()
+        val containerMatch = Pattern.compile("<div[^>]+class=[\"'][^\"']*(?:reading-content|page-break|chapter-content|wp-manga-chapter)[^\"']*[\"'][^>]*>([\\s\\S]{0,160000})", Pattern.CASE_INSENSITIVE).matcher(html)
+        val scanHtml = if (containerMatch.find()) containerMatch.group(1).orEmpty() else html
+        val hasContainer = scanHtml != html
+        val imgMatcher = Pattern.compile("<img\\b([^>]+)>", Pattern.CASE_INSENSITIVE).matcher(scanHtml)
+        val pages = mutableListOf<ReaderPage>()
+        val seen = mutableSetOf<String>()
+        while (imgMatcher.find()) {
+            val attrs = imgMatcher.group(1).orEmpty()
+            val srcMatch = Regex("\\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(attrs)
+                ?: Regex("\\b(?:data-srcset|srcset)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(attrs)
+            var rawSrc = srcMatch?.groupValues?.getOrNull(1).orEmpty().split(",").firstOrNull()?.trim()?.split(Regex("\\s+"))?.firstOrNull().orEmpty()
+            if (rawSrc.isBlank() || rawSrc.startsWith("data:", true)) continue
+            if (rawSrc.startsWith("//")) rawSrc = "https:$rawSrc"
+            else if (rawSrc.startsWith("/")) {
+                val origin = extractOrigin(baseUrl).ifBlank { "https://toonily.com" }.trimEnd('/')
+                rawSrc = "$origin$rawSrc"
+            }
+            val lower = rawSrc.lowercase()
+            if (lower.contains("logo") || lower.contains("favicon") || lower.contains("avatar") || lower.contains("banner") || lower.contains("spinner") || lower.contains("1x1") || lower.contains("/themes/")) continue
+            if (hasContainer || lower.contains("tnlycdn") || Regex("\\.(jpg|jpeg|png|webp|avif)").containsMatchIn(lower)) {
+                if (seen.add(rawSrc)) {
+                    pages.add(ReaderPage(pageNumber = pages.size + 1, imageUrl = rawSrc))
+                }
+            }
+        }
+        return pages
     }
 
     // --- Local Persistence for Bookmarks (No server needed) ---

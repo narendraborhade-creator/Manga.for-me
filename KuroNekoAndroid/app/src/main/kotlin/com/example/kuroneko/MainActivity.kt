@@ -156,6 +156,8 @@ class MainActivity : ComponentActivity() {
                 "mangakakalot.com",
                 "nhentai",
                 "toonily",
+                "tnlycdn.com",
+                "tnlycdn",
                 "hiperdex",
                 "manhwa18",
                 "doujindesu",
