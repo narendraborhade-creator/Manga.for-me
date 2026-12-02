@@ -14,6 +14,11 @@ import {
   getSourceListings,
   getSourceListingsDetailed
 } from './server/mangaProvider.js';
+import {
+  getToonilyListingsDetailed,
+  getToonilyDetails,
+  getToonilyChapterPages
+} from './server/toonilyProvider.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -153,6 +158,28 @@ const server = http.createServer(async (req, res) => {
         : await getSourceListings(sourceId, type, q, homeUrl);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (pathname === '/api/toonily' || pathname === '/.netlify/functions/toonily') {
+      const action = (urlObj.searchParams.get('action') || urlObj.searchParams.get('type') || 'popular').toLowerCase().trim();
+      let payload;
+      if (action === 'details') {
+        const target = (urlObj.searchParams.get('id') || urlObj.searchParams.get('url') || '').slice(0, 300);
+        const refresh = urlObj.searchParams.get('refresh') === 'true';
+        payload = target ? await getToonilyDetails(target, refresh) : { error: 'Missing id or url' };
+      } else if (action === 'read' || action === 'pages') {
+        const chapterId = (urlObj.searchParams.get('chapterId') || urlObj.searchParams.get('url') || '').slice(0, 400);
+        const mangaId = (urlObj.searchParams.get('mangaId') || '').slice(0, 250);
+        const ch = (urlObj.searchParams.get('ch') || '1').slice(0, 40);
+        payload = await getToonilyChapterPages(chapterId, mangaId, ch);
+      } else {
+        const q = (urlObj.searchParams.get('q') || '').slice(0, 200);
+        const page = Math.max(1, parseInt(urlObj.searchParams.get('page') || '1', 10) || 1);
+        payload = await getToonilyListingsDetailed(action === 'latest' ? 'latest' : (action === 'search' || q ? 'search' : 'popular'), q, page);
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(payload || { items: [] }));
       return;
     }
 

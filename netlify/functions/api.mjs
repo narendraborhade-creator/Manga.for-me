@@ -9,6 +9,11 @@ import {
   getSourceListings,
   getSourceListingsDetailed
 } from '../../server/mangaProvider.js';
+import {
+  getToonilyListingsDetailed,
+  getToonilyDetails,
+  getToonilyChapterPages
+} from '../../server/toonilyProvider.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -118,6 +123,12 @@ export default async (req) => {
           primaryReferer = 'https://mangapill.com/';
         } else if (host.includes('mangakatana')) {
           primaryReferer = 'https://mangakatana.com/';
+        } else if (host.includes('toonily') || host.includes('tnlycdn')) {
+          primaryReferer = 'https://toonily.com/';
+        } else if (host.includes('manga18fx')) {
+          primaryReferer = 'https://manga18fx.com/';
+        } else if (host.includes('nhentai')) {
+          primaryReferer = 'https://nhentai.net/';
         } else {
           primaryReferer = parsed.origin + '/';
         }
@@ -127,9 +138,10 @@ export default async (req) => {
 
       const imgRes = await fetch(targetUrl, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           'Referer': primaryReferer,
-          'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
+          'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+          ...(primaryReferer.includes('toonily.com') ? { 'Cookie': 'toonily-mature=1' } : {})
         }
       });
 
@@ -184,6 +196,28 @@ export default async (req) => {
         ? await getSourceListingsDetailed(sourceId, type, q, homeUrl)
         : await getSourceListings(sourceId, type, q, homeUrl);
       return jsonResponse(payload || (detailed ? { items: [], sourceId, cloudflareBlocked: false } : []));
+    }
+
+    // 9b. Dedicated Toonily endpoint (popular, latest, search, details, read)
+    if (pathname === '/api/toonily') {
+      const action = (urlObj.searchParams.get('action') || urlObj.searchParams.get('type') || 'popular').toLowerCase().trim();
+      if (action === 'details') {
+        const target = (urlObj.searchParams.get('id') || urlObj.searchParams.get('url') || '').slice(0, 300);
+        const refresh = urlObj.searchParams.get('refresh') === 'true';
+        const det = target ? await getToonilyDetails(target, refresh) : null;
+        return jsonResponse(det || { id: target, chapters: [], error: 'Missing or invalid Toonily target' }, 200, 'no-store');
+      }
+      if (action === 'read' || action === 'pages') {
+        const chapterId = (urlObj.searchParams.get('chapterId') || urlObj.searchParams.get('url') || '').slice(0, 400);
+        const mangaId = (urlObj.searchParams.get('mangaId') || '').slice(0, 250);
+        const ch = (urlObj.searchParams.get('ch') || '1').slice(0, 40);
+        const pages = await getToonilyChapterPages(chapterId, mangaId, ch);
+        return jsonResponse(pages || { chapterId, totalPages: 0, pages: [] }, 200, pages?.cloudflareBlocked ? 'no-store' : 's-maxage=600, stale-while-revalidate=1200');
+      }
+      const q = (urlObj.searchParams.get('q') || '').slice(0, 200);
+      const page = Math.max(1, parseInt(urlObj.searchParams.get('page') || '1', 10) || 1);
+      const list = await getToonilyListingsDetailed(action === 'latest' ? 'latest' : (action === 'search' || q ? 'search' : 'popular'), q, page);
+      return jsonResponse(list, 200, list.cloudflareBlocked ? 'no-store' : 's-maxage=120, stale-while-revalidate=240');
     }
 
     // 10. Anime Skip
