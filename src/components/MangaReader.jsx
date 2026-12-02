@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Loader2, AlertCircle, ExternalLink, Sparkles } from 'lucide-react';
+import { Loader2, AlertCircle, ExternalLink, Sparkles, Globe, ShieldAlert } from 'lucide-react';
 import { fetchChapterPages, fetchMangaChapters, getChapterSourceUrl, cleanTitle } from '../services/mangaApi';
 import { 
   recordReadingProgress, 
@@ -48,6 +48,7 @@ export default function MangaReader({
   const [initialLoading, setInitialLoading] = useState(true);
   const [chapterSourceUrl, setChapterSourceUrl] = useState(null);
   const [initialError, setInitialError] = useState(null);
+  const [initialCloudflareBlocked, setInitialCloudflareBlocked] = useState(false);
 
   // Safety watchdog: prevent infinite spinner buffering if network stalls
   useEffect(() => {
@@ -393,6 +394,7 @@ export default function MangaReader({
     let isMounted = true;
     setInitialLoading(true);
     setInitialError(null);
+    setInitialCloudflareBlocked(false);
     setActiveChapterId(chapterId);
     setActiveChapterNumber(chapterNumber);
     setActivePageNumber(1);
@@ -414,10 +416,12 @@ export default function MangaReader({
           setChapterSourceUrl(data.sourceUrl);
         }
         if (!data || !data.pages || data.pages.length === 0) {
-          setInitialError(data?.warning || `Chapter ${chapterNumber} is ready to read online via the verified source bridge.`);
+          setInitialCloudflareBlocked(Boolean(data?.cloudflareBlocked));
+          setInitialError(data?.warning || `Could not load Chapter ${chapterNumber} pages from this source.`);
           setInitialLoading(false);
           return;
         }
+        setInitialCloudflareBlocked(false);
 
         setLoadedChapters([
           {
@@ -611,6 +615,7 @@ export default function MangaReader({
     currentHandledChapterIdRef.current = targetChapterId;
     setInitialLoading(true);
     setInitialError(null);
+    setInitialCloudflareBlocked(false);
     setLoadedChapters([]);
     setNextChapterError(null);
     setActiveChapterId(targetChapterId);
@@ -631,10 +636,12 @@ export default function MangaReader({
           setChapterSourceUrl(data.sourceUrl);
         }
         if (!data || !data.pages || data.pages.length === 0) {
-          setInitialError(data?.warning || `Chapter ${targetChapterNumber} is ready to read online via the verified source bridge.`);
+          setInitialCloudflareBlocked(Boolean(data?.cloudflareBlocked));
+          setInitialError(data?.warning || `Could not load Chapter ${targetChapterNumber} pages from this source.`);
           setInitialLoading(false);
           return;
         }
+        setInitialCloudflareBlocked(false);
 
         const chapMeta = allChaptersRef.current.find((c) => String(c.id) === String(targetChapterId));
         setLoadedChapters([
@@ -678,6 +685,7 @@ export default function MangaReader({
       const data = await fetchChapterPages(targetChapId, mangaId, activeChapterNumber, mangaTitle);
       if (data && data.pages && data.pages.length > 0) {
         setInitialError(null);
+        setInitialCloudflareBlocked(false);
         setLoadedChapters((prev) => {
           if (prev.length === 0) {
             const chapMeta = allChaptersRef.current.find((c) => String(c.id) === String(targetChapId));
@@ -695,6 +703,9 @@ export default function MangaReader({
           );
         });
         setActiveTotalPages(data.pages.length);
+      } else if (data) {
+        setInitialCloudflareBlocked(Boolean(data.cloudflareBlocked));
+        if (data.warning) setInitialError(data.warning);
       }
     } catch (err) {
       console.error('Error reloading chapter:', err);
@@ -702,6 +713,24 @@ export default function MangaReader({
       setIsReloadingChapter(false);
     }
   }, [chapterId, isReloadingChapter, mangaId, mangaTitle, activeChapterNumber]);
+
+  const openChapterInWebView = useCallback((targetUrl) => {
+    if (!targetUrl || typeof window === 'undefined') return;
+    if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
+      window.AndroidBridge.openWebView(targetUrl, `${cleanTitle(mangaTitle || 'Chapter')} Ch. ${activeChapterNumber || chapterNumber}`);
+      return;
+    }
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }, [mangaTitle, activeChapterNumber, chapterNumber]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !initialError) return undefined;
+    const handleWebViewReturned = () => {
+      handleReloadCurrentChapter();
+    };
+    window.addEventListener('kuroneko:webview_returned', handleWebViewReturned);
+    return () => window.removeEventListener('kuroneko:webview_returned', handleWebViewReturned);
+  }, [initialError, handleReloadCurrentChapter]);
 
   // Track scroll position in Webtoon mode & auto-hide controls on scroll
   const handleScroll = useCallback(() => {
@@ -1117,19 +1146,31 @@ export default function MangaReader({
             </div>
           ) : initialError ? (
             <div className="max-w-lg w-full mx-auto p-6 sm:p-8 rounded-3xl bg-[#090d1a]/95 border border-rose-500/30 text-center space-y-5 my-auto shadow-2xl backdrop-blur-2xl glass-card">
-              <div className="w-16 h-16 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-center justify-center text-rose-400 mx-auto shadow-lg shadow-rose-500/20">
-                <AlertCircle className="w-8 h-8 animate-pulse text-rose-400" />
+              <div className={`w-16 h-16 rounded-2xl border flex items-center justify-center mx-auto shadow-lg ${
+                initialCloudflareBlocked
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-400 shadow-amber-500/20'
+                  : 'bg-rose-500/15 border-rose-500/40 text-rose-400 shadow-rose-500/20'
+              }`}>
+                {initialCloudflareBlocked ? (
+                  <ShieldAlert className="w-8 h-8 text-amber-400" />
+                ) : (
+                  <AlertCircle className="w-8 h-8 animate-pulse text-rose-400" />
+                )}
               </div>
               <div className="space-y-2">
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-950/80 border border-rose-500/30 text-rose-300 font-mono text-[10px] uppercase tracking-wider">
-                  <Sparkles className="w-3 h-3 text-rose-400" />
-                  <span>CHAPTER MIRROR RECOVERY</span>
+                <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border font-mono text-[10px] uppercase tracking-wider ${
+                  initialCloudflareBlocked
+                    ? 'bg-amber-950/80 border-amber-500/30 text-amber-300'
+                    : 'bg-rose-950/80 border-rose-500/30 text-rose-300'
+                }`}>
+                  <Sparkles className="w-3 h-3" />
+                  <span>{initialCloudflareBlocked ? 'CLOUDFLARE VERIFICATION REQUIRED' : 'SOURCE CHAPTER RECOVERY'}</span>
                 </div>
                 <h3 className="text-lg sm:text-xl font-black text-white tracking-tight">
                   Chapter {activeChapterNumber || chapterNumber}
                 </h3>
                 <p className="text-xs sm:text-sm text-slate-300 leading-relaxed max-w-md mx-auto">
-                  {cleanTitle(mangaTitle || 'Manga')} Chapter {activeChapterNumber || chapterNumber} pages are synchronizing from high-speed mirror sources.
+                  {initialError || `${cleanTitle(mangaTitle || 'Manga')} Chapter ${activeChapterNumber || chapterNumber} could not be loaded from this source.`}
                 </p>
               </div>
 
@@ -1143,6 +1184,7 @@ export default function MangaReader({
                         onClick={() => {
                           setInitialLoading(true);
                           setInitialError(null);
+                          setInitialCloudflareBlocked(false);
                           jumpToChapter(activeChapterId || chapterId, activeChapterNumber || chapterNumber);
                         }}
                         className="flex-1 py-3.5 px-6 rounded-2xl text-sm font-black text-white bg-gradient-to-r from-rose-600 via-pink-600 to-rose-500 hover:from-rose-500 hover:to-pink-500 shadow-xl shadow-rose-600/30 flex items-center justify-center gap-2.5 transition-all transform hover:-translate-y-0.5 active:translate-y-0 text-center tracking-wide group cursor-pointer"
@@ -1152,13 +1194,24 @@ export default function MangaReader({
                       </button>
 
                       {targetUrl && (
+                        <button
+                          type="button"
+                          onClick={() => openChapterInWebView(targetUrl)}
+                          className="py-3.5 px-5 rounded-2xl text-sm font-bold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg"
+                        >
+                          <Globe className="w-4 h-4" />
+                          <span>{initialCloudflareBlocked ? 'Verify in WebView' : 'Open WebView'}</span>
+                        </button>
+                      )}
+
+                      {targetUrl && (
                         <a
                           href={targetUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="py-3.5 px-5 rounded-2xl text-sm font-bold text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg hover:shadow-cyan-500/20"
+                          className="py-3.5 px-4 rounded-2xl text-sm font-bold text-cyan-300 bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/30 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg hover:shadow-cyan-500/20"
+                          title="Open in External Browser"
                         >
-                          <span>Open Web Mirror</span>
                           <ExternalLink className="w-4 h-4" />
                         </a>
                       )}

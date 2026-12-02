@@ -39,6 +39,7 @@ import {
   uninstallExtension,
   toggleExtensionState,
   togglePinExtension,
+  toggleNsfwSourceAccess,
   flattenExtensionSources,
   fetchSourcePopular,
   fetchSourceLatest,
@@ -111,12 +112,14 @@ export default function ExtensionsView({
   const [globalSearchActive, setGlobalSearchActive] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
   const [globalResults, setGlobalResults] = useState([]);
+  const [globalSourceGroups, setGlobalSourceGroups] = useState({});
   const [searchingGlobal, setSearchingGlobal] = useState(false);
 
   // Dedicated 18+ NSFW Search State
   const [sourceSearchMode, setSourceSearchMode] = useState('standard'); // 'standard' | 'nsfw'
   const [nsfwQuery, setNsfwQuery] = useState('');
   const [nsfwResults, setNsfwResults] = useState([]);
+  const [nsfwSourceGroups, setNsfwSourceGroups] = useState({});
   const [searchingNsfw, setSearchingNsfw] = useState(false);
   const [nsfwSearchActive, setNsfwSearchActive] = useState(false);
   const [nsfwFeedMode, setNsfwFeedMode] = useState('popular'); // 'popular' | 'latest' | 'search'
@@ -124,6 +127,25 @@ export default function ExtensionsView({
   const [nsfwPopularList, setNsfwPopularList] = useState([]);
   const [nsfwSourceFilter, setNsfwSourceFilter] = useState('');
   const [nsfwSourceScope, setNsfwSourceScope] = useState('all'); // 'installed' | 'all'
+
+  const browsingSourceRef = useRef(null);
+  const browsingQueryRef = useRef('');
+  const handleOpenSourceBrowseRef = useRef(null);
+  useEffect(() => {
+    browsingSourceRef.current = browsingSource;
+  }, [browsingSource]);
+  useEffect(() => {
+    browsingQueryRef.current = sourceQuery;
+  }, [sourceQuery]);
+
+  const openSourceWebView = useCallback((targetUrl, title = 'Source Browser') => {
+    if (!targetUrl || typeof window === 'undefined') return;
+    if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
+      window.AndroidBridge.openWebView(targetUrl, title);
+      return;
+    }
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }, []);
 
   const nsfwSearchSeq = useRef(0);
   const browseSeqRef = useRef(0);
@@ -134,7 +156,7 @@ export default function ExtensionsView({
     nsfwQueryRef.current = nsfwQuery;
   }, [nsfwQuery]);
 
-  // Handle Dedicated 18+ NSFW Search
+  // Handle Dedicated 18+ NSFW Search (Grouped per user-enabled source — Mihon style)
   const handleExecuteNsfwSearch = useCallback(async (e, directQuery = null) => {
     if (e && e.preventDefault) e.preventDefault();
     const queryToUse = directQuery !== null ? String(directQuery) : nsfwQueryRef.current;
@@ -150,10 +172,29 @@ export default function ExtensionsView({
     setNsfwResults([]);
     setNsfwFeedMode('search');
 
+    const activeNsfw = getAllNsfwSources([], getInstalledExtensions()).filter(s => s.isInstalled && s.enabled);
+    const initialGroups = {};
+    activeNsfw.forEach(s => {
+      const k = String(s.id || s.name).toLowerCase();
+      initialGroups[k] = { source: s, items: [], loading: true, errorMeta: null };
+    });
+    setNsfwSourceGroups(initialGroups);
+
     try {
       const seenStream = new Set();
-      const results = await searchNsfwSources(queryToUse.trim(), (srcName, list) => {
-        if (currentSeq !== nsfwSearchSeq.current || !Array.isArray(list) || list.length === 0) return;
+      const results = await searchNsfwSources(queryToUse.trim(), (srcName, list, srcObj, errorMeta) => {
+        if (currentSeq !== nsfwSearchSeq.current) return;
+        const gKey = String(srcObj?.id || srcName || '').toLowerCase();
+        setNsfwSourceGroups((prev) => ({
+          ...prev,
+          [gKey]: {
+            source: srcObj || prev[gKey]?.source || { id: gKey, name: srcName },
+            items: Array.isArray(list) ? list : [],
+            loading: false,
+            errorMeta: errorMeta || list?.sourceError || null,
+          }
+        }));
+        if (!Array.isArray(list) || list.length === 0) return;
         setNsfwResults((prev) => {
           const next = [...prev];
           for (const item of list) {
@@ -178,6 +219,13 @@ export default function ExtensionsView({
     } finally {
       if (currentSeq === nsfwSearchSeq.current) {
         setSearchingNsfw(false);
+        setNsfwSourceGroups((prev) => {
+          const settled = { ...prev };
+          Object.keys(settled).forEach(k => {
+            if (settled[k]?.loading) settled[k] = { ...settled[k], loading: false };
+          });
+          return settled;
+        });
       }
     }
   }, []);
@@ -238,8 +286,24 @@ export default function ExtensionsView({
       setShowNsfw(isNsfwAllowed());
     };
 
+    const handleWebViewReturned = () => {
+      const activeBrowse = browsingSourceRef.current;
+      if (activeBrowse?.source && handleOpenSourceBrowseRef.current) {
+        handleOpenSourceBrowseRef.current(
+          activeBrowse.source,
+          activeBrowse.mode || 'popular',
+          activeBrowse.activeSubSource || null,
+          browsingQueryRef.current || ''
+        );
+      }
+    };
+
     window.addEventListener('mihon:extension_update', handleUpdate);
-    return () => window.removeEventListener('mihon:extension_update', handleUpdate);
+    window.addEventListener('kuroneko:webview_returned', handleWebViewReturned);
+    return () => {
+      window.removeEventListener('mihon:extension_update', handleUpdate);
+      window.removeEventListener('kuroneko:webview_returned', handleWebViewReturned);
+    };
   }, [refreshInstalled, refreshRepos]);
 
   // Load extension store catalog from connected repositories
@@ -463,6 +527,7 @@ export default function ExtensionsView({
       }
     }
   };
+  handleOpenSourceBrowseRef.current = handleOpenSourceBrowse;
 
   // Search inside currently open Source Browser
   const handleSourceSearch = async (e) => {
@@ -501,9 +566,21 @@ export default function ExtensionsView({
     setSearchingGlobal(true);
     setGlobalSearchActive(true);
     setGlobalResults([]);
+    setGlobalSourceGroups({});
 
     try {
-      const results = await searchAllInstalledSources(globalQuery.trim());
+      const results = await searchAllInstalledSources(globalQuery.trim(), (srcName, list, subObj, errorMeta) => {
+        if (reqSeq !== globalSearchSeqRef.current) return;
+        const gKey = String(subObj?.id || srcName || '').toLowerCase();
+        setGlobalSourceGroups(prev => ({
+          ...prev,
+          [gKey]: {
+            source: subObj || { id: gKey, name: srcName },
+            items: Array.isArray(list) ? list : [],
+            errorMeta: errorMeta || list?.sourceError || null,
+          }
+        }));
+      });
       if (reqSeq === globalSearchSeqRef.current) {
         setGlobalResults(results);
       }
@@ -858,7 +935,7 @@ export default function ExtensionsView({
               </div>
             )}
 
-            {/* Global Standard Search Results Panel */}
+            {/* Global Standard Search Results Panel (Grouped Per Source — Mihon Style) */}
             {sourceSearchMode === 'standard' && globalSearchActive && (
               <div className="pt-3 border-t border-white/10 space-y-4">
                 <div className="flex items-center justify-between text-xs font-mono">
@@ -868,10 +945,54 @@ export default function ExtensionsView({
                   <span className="text-slate-400">{globalResults.length} titles found</span>
                 </div>
 
-                {searchingGlobal ? (
+                {searchingGlobal && globalResults.length === 0 ? (
                   <div className="py-12 flex flex-col items-center justify-center gap-2">
                     <Loader2 className="w-7 h-7 text-cyan-400 animate-spin" />
                     <p className="text-xs text-slate-400 font-mono">Querying installed scrapers concurrently...</p>
+                  </div>
+                ) : Object.keys(globalSourceGroups).length > 0 ? (
+                  <div className="space-y-4">
+                    {Object.values(globalSourceGroups).map((group) => {
+                      const gSrc = group.source || {};
+                      const gName = gSrc.name || gSrc.extensionName || gSrc.id || 'Source';
+                      const items = Array.isArray(group.items) ? group.items : [];
+                      if (items.length === 0 && !group.errorMeta?.cloudflareBlocked) return null;
+                      return (
+                        <div key={String(gSrc.id || gName)} className="rounded-2xl bg-slate-950/75 border border-white/10 p-3.5 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs sm:text-sm font-bold text-white font-['Outfit']">{gName}</span>
+                            {items.length > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-bold">
+                                {items.length} results
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openSourceWebView(group.errorMeta?.sourceUrl || gSrc.homeUrl, gName)}
+                                className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                <Globe className="w-3 h-3" />
+                                <span>Verify in WebView</span>
+                              </button>
+                            )}
+                          </div>
+                          {items.length > 0 ? (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                              {items.map((item, idx) => (
+                                <MangaCard key={`${gSrc.id || gName}_${item.id}_${idx}`} manga={item} onSelect={onSelectManga} />
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-amber-300/80 font-mono">{group.errorMeta?.error || 'Verification required.'}</p>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!searchingGlobal && globalResults.length === 0 && Object.values(globalSourceGroups).every(g => !(g.items?.length > 0) && !g.errorMeta?.cloudflareBlocked) && (
+                      <div className="py-10 text-center text-slate-400 text-sm">
+                        No results found across your installed sources for "{globalQuery}".
+                      </div>
+                    )}
                   </div>
                 ) : globalResults.length === 0 ? (
                   <div className="py-10 text-center text-slate-400 text-sm">
@@ -892,47 +1013,26 @@ export default function ExtensionsView({
               </div>
             )}
 
-            {/* Separate 18+ NSFW Search Results Panel */}
+            {/* Separate 18+ NSFW Search Results Panel (Grouped Per Source — Mihon Style) */}
             {sourceSearchMode === 'nsfw' && nsfwSearchActive && (
-              <div className="pt-3 border-t border-rose-500/20 space-y-4">
-                <div className="flex items-center justify-between text-xs font-mono">
-                  <span className="text-rose-400 font-bold flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 text-rose-400" />
-                    <span>18+ NSFW RESULTS (All Active 18+ Sources):</span>
-                  </span>
-                  <span className="text-rose-300 font-semibold">{nsfwResults.length} adult titles found</span>
-                </div>
-
-                {searchingNsfw && nsfwResults.length === 0 ? (
-                  <div className="py-12 flex flex-col items-center justify-center gap-2">
-                    <Loader2 className="w-7 h-7 text-rose-500 animate-spin" />
-                    <p className="text-xs text-rose-300 font-mono">Concurrently querying Manga18fx & Adult feeds...</p>
-                  </div>
-                ) : nsfwResults.length === 0 ? (
-                  <div className="py-10 text-center text-slate-400 text-sm">
-                    No adult titles found for "{nsfwQuery}". Try a broader term like "Teacher", "Secret", or "Harem".
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {searchingNsfw && (
-                      <div className="flex items-center gap-2 text-[11px] font-mono text-rose-300">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
-                        <span>Streaming additional 18+ sources in background...</span>
-                      </div>
-                    )}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
-                      {nsfwResults.map((item, idx) => (
-                        <div key={`${item.sourceName || 'm18'}_${item.id}_${idx}`} className="relative group">
-                          <MangaCard manga={item} onSelect={onSelectManga} />
-                          <span className="absolute top-2 left-2 z-20 px-2 py-0.5 rounded-md text-[9px] font-mono font-black bg-rose-950/90 text-rose-300 border border-rose-500/50 backdrop-blur-md shadow-md pointer-events-none">
-                            {item.sourceName || '18+ Adult'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
+              <NsfwGroupedResultsView
+                nsfwQuery={nsfwQuery}
+                searchingNsfw={searchingNsfw}
+                nsfwSourceGroups={nsfwSourceGroups}
+                nsfwResults={nsfwResults}
+                onSelectManga={onSelectManga}
+                openSourceWebView={openSourceWebView}
+                onRetrySource={async (src) => {
+                  if (!src) return;
+                  const gKey = String(src.id || src.name).toLowerCase();
+                  setNsfwSourceGroups(prev => ({ ...prev, [gKey]: { ...(prev[gKey] || { source: src }), loading: true, errorMeta: null } }));
+                  const list = await searchSourceManga(src.id, nsfwQuery, src);
+                  setNsfwSourceGroups(prev => ({
+                    ...prev,
+                    [gKey]: { source: src, items: Array.isArray(list) ? list : [], loading: false, errorMeta: list?.sourceError || null }
+                  }));
+                }}
+              />
             )}
           </div>
 
@@ -1305,7 +1405,7 @@ export default function ExtensionsView({
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    Active ({allNsfwSources.filter(s => s.isInstalled).length})
+                    Enabled ({allNsfwSources.filter(s => s.isInstalled && s.enabled).length})
                   </button>
                   <button
                     type="button"
@@ -1316,7 +1416,7 @@ export default function ExtensionsView({
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    All Repo 18+ ({allNsfwSources.length})
+                    All 18+ Sources ({allNsfwSources.length})
                   </button>
                 </div>
 
@@ -1338,7 +1438,7 @@ export default function ExtensionsView({
                 No 18+ sources match "{nsfwSourceFilter}".
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto pr-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[440px] overflow-y-auto pr-1">
                 {filteredNsfwSources.map((src, idx) => {
                   const extTarget = src.parentExtension || {
                     pkg: src.extensionPkg || `ext.${src.id}`,
@@ -1350,10 +1450,15 @@ export default function ExtensionsView({
                     sources: [src]
                   };
                   const domain = extractDomain(src.homeUrl);
+                  const isSourceEnabled = Boolean(src.isInstalled && src.enabled);
                   return (
                     <div
                       key={`${src.extensionPkg || src.id}_${src.id}_${idx}`}
-                      className="p-3.5 rounded-2xl border bg-slate-900/80 border-rose-500/20 hover:border-rose-400/50 transition-all flex flex-col justify-between gap-2.5 shadow-md"
+                      className={`p-3.5 rounded-2xl border transition-all flex flex-col justify-between gap-2.5 shadow-md ${
+                        isSourceEnabled
+                          ? 'bg-slate-900/85 border-rose-500/25 hover:border-rose-400/50'
+                          : 'bg-slate-950/70 border-white/10 opacity-75 hover:opacity-100'
+                      }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -1371,34 +1476,70 @@ export default function ExtensionsView({
                             </div>
                             <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 mt-0.5">
                               <span className="px-1.5 rounded bg-slate-800 text-slate-200 font-bold uppercase">{src.language || 'all'}</span>
-                              {domain && <span className="truncate max-w-[130px]">{domain}</span>}
+                              {domain && <span className="truncate max-w-[120px]">{domain}</span>}
                             </div>
                           </div>
                         </div>
 
-                        {src.apkUrl && (
+                        <div className="flex items-center gap-1 flex-shrink-0">
                           <button
                             type="button"
-                            onClick={() => triggerFileDownload(src.apkUrl, `${src.extensionPkg || src.name}.apk`)}
-                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-emerald-500/20 text-slate-300 hover:text-emerald-300 border border-white/10 transition-all cursor-pointer flex-shrink-0"
-                            title="Download Extension APK"
+                            onClick={async () => {
+                              await toggleNsfwSourceAccess(src, !isSourceEnabled);
+                              refreshInstalled();
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer ${
+                              isSourceEnabled
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25'
+                                : 'bg-slate-800 text-slate-400 border-white/10 hover:text-white'
+                            }`}
+                            title={isSourceEnabled ? 'Turn source OFF in Global 18+ Search' : 'Turn source ON in Global 18+ Search'}
                           >
-                            <Smartphone className="w-3.5 h-3.5" />
+                            {isSourceEnabled ? 'ON' : 'OFF'}
                           </button>
-                        )}
+
+                          {src.isInstalled && src.extensionPkg && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                togglePinExtension(src.extensionPkg);
+                                refreshInstalled();
+                              }}
+                              className={`p-1.5 rounded-lg border transition-all cursor-pointer ${
+                                src.isPinned
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                  : 'text-slate-500 hover:text-slate-300 border-transparent hover:border-white/10'
+                              }`}
+                              title={src.isPinned ? 'Unpin source' : 'Pin source to top'}
+                            >
+                              <Pin className={`w-3.5 h-3.5 ${src.isPinned ? 'fill-amber-400' : ''}`} />
+                            </button>
+                          )}
+
+                          {src.apkUrl && (
+                            <button
+                              type="button"
+                              onClick={() => triggerFileDownload(src.apkUrl, `${src.extensionPkg || src.name}.apk`)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-emerald-500/20 text-slate-300 hover:text-emerald-300 border border-white/10 transition-all cursor-pointer flex-shrink-0"
+                              title="Download Extension APK"
+                            >
+                              <Smartphone className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/5 font-mono text-[11px]">
+                      <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-white/5 font-mono text-[11px]">
                         <button
                           type="button"
                           onClick={async () => {
-                            if (!src.isInstalled && src.parentExtension) {
-                              await installExtension(src.parentExtension);
+                            if (!isSourceEnabled) {
+                              await toggleNsfwSourceAccess(src, true);
                               refreshInstalled();
                             }
                             handleOpenSourceBrowse(extTarget, 'popular', src);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/70 border border-rose-500/35 text-rose-200 hover:text-white transition-all flex items-center justify-center gap-1 cursor-pointer font-bold"
+                          className="px-2 py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/70 border border-rose-500/35 text-rose-200 hover:text-white transition-all flex items-center justify-center gap-1 cursor-pointer font-bold"
                         >
                           <Flame className="w-3 h-3 text-rose-400" />
                           <span>Popular</span>
@@ -1406,16 +1547,26 @@ export default function ExtensionsView({
                         <button
                           type="button"
                           onClick={async () => {
-                            if (!src.isInstalled && src.parentExtension) {
-                              await installExtension(src.parentExtension);
+                            if (!isSourceEnabled) {
+                              await toggleNsfwSourceAccess(src, true);
                               refreshInstalled();
                             }
                             handleOpenSourceBrowse(extTarget, 'latest', src);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-800 border border-white/10 text-slate-300 hover:text-white transition-all flex items-center justify-center gap-1 cursor-pointer font-bold"
+                          className="px-2 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-800 border border-white/10 text-slate-300 hover:text-white transition-all flex items-center justify-center gap-1 cursor-pointer font-bold"
                         >
                           <Clock className="w-3 h-3 text-slate-400" />
                           <span>Latest</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openSourceWebView(src.homeUrl, src.name)}
+                          disabled={!src.homeUrl}
+                          className="px-2 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 hover:text-white transition-all flex items-center justify-center gap-1 cursor-pointer font-bold disabled:opacity-40"
+                          title="Open site in WebView (solve Cloudflare / verify cookies)"
+                        >
+                          <Globe className="w-3 h-3 text-amber-400" />
+                          <span>WebView</span>
                         </button>
                       </div>
                     </div>
@@ -1425,50 +1576,53 @@ export default function ExtensionsView({
             )}
           </div>
 
-          {/* 18+ Content Display Grid */}
-          <div className="space-y-4">
-            <div className="flex items-center justify-between text-xs font-mono">
-              <span className="text-rose-400 font-bold flex items-center gap-2 tracking-wider">
-                <ShieldAlert className="w-4 h-4 text-rose-500" />
-                <span>
-                  {nsfwFeedMode === 'search'
-                    ? `SEARCH RESULTS FOR "${nsfwQuery}" (${nsfwResults.length})`
-                    : nsfwFeedMode === 'latest'
-                      ? `LATEST 18+ RELEASES (${nsfwPopularList.length})`
-                      : `TRENDING 18+ MANHWA & DOUJIN (${nsfwPopularList.length})`}
+          {/* 18+ Content Display: Mihon Grouped Search OR Enabled Source Feed */}
+          {nsfwFeedMode === 'search' ? (
+            <NsfwGroupedResultsView
+              nsfwQuery={nsfwQuery}
+              searchingNsfw={searchingNsfw}
+              nsfwSourceGroups={nsfwSourceGroups}
+              nsfwResults={nsfwResults}
+              onSelectManga={onSelectManga}
+              openSourceWebView={openSourceWebView}
+              onBackToTrending={() => handleLoadNsfwFeed('popular')}
+              onRetrySource={async (src) => {
+                if (!src) return;
+                const gKey = String(src.id || src.name).toLowerCase();
+                setNsfwSourceGroups(prev => ({ ...prev, [gKey]: { ...(prev[gKey] || { source: src }), loading: true, errorMeta: null } }));
+                const list = await searchSourceManga(src.id, nsfwQuery, src);
+                setNsfwSourceGroups(prev => ({
+                  ...prev,
+                  [gKey]: { source: src, items: Array.isArray(list) ? list : [], loading: false, errorMeta: list?.sourceError || null }
+                }));
+              }}
+            />
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span className="text-rose-400 font-bold flex items-center gap-2 tracking-wider">
+                  <ShieldAlert className="w-4 h-4 text-rose-500" />
+                  <span>
+                    {nsfwFeedMode === 'latest'
+                      ? `LATEST FROM ENABLED 18+ SOURCES (${nsfwPopularList.length})`
+                      : `POPULAR FROM ENABLED 18+ SOURCES (${nsfwPopularList.length})`}
+                  </span>
                 </span>
-              </span>
-
-              {nsfwFeedMode === 'search' && (
-                <button
-                  onClick={() => handleLoadNsfwFeed('popular')}
-                  className="text-xs text-rose-400 hover:underline cursor-pointer"
-                >
-                  ← Back to Trending
-                </button>
-              )}
-            </div>
-
-            {(searchingNsfw || loadingNsfwFeed) && (nsfwFeedMode === 'search' ? nsfwResults : nsfwPopularList).length === 0 ? (
-              <div className="py-20 flex flex-col items-center justify-center gap-3">
-                <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
-                <p className="text-xs text-rose-300 font-mono">Retrieving adult titles from Manga18fx & Adult feeds...</p>
               </div>
-            ) : (nsfwFeedMode === 'search' ? nsfwResults : nsfwPopularList).length === 0 ? (
-              <div className="py-16 text-center text-slate-400 text-sm space-y-2">
-                <p>No adult titles found matching your search.</p>
-                <p className="text-xs text-slate-500">Try one of the trending tags above or click Trending 18+.</p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {searchingNsfw && nsfwFeedMode === 'search' && (
-                  <div className="flex items-center gap-2 text-[11px] font-mono text-rose-300">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
-                    <span>Streaming additional 18+ sources in background...</span>
-                  </div>
-                )}
+
+              {loadingNsfwFeed && nsfwPopularList.length === 0 ? (
+                <div className="py-20 flex flex-col items-center justify-center gap-3">
+                  <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
+                  <p className="text-xs text-rose-300 font-mono">Querying your enabled 18+ sources...</p>
+                </div>
+              ) : nsfwPopularList.length === 0 ? (
+                <div className="py-14 text-center text-slate-400 text-sm space-y-2">
+                  <p>No titles loaded from your enabled 18+ sources right now.</p>
+                  <p className="text-xs text-slate-500">Tap any source card above to browse it directly, turn sources ON/OFF, or open WebView if a site requires Cloudflare verification.</p>
+                </div>
+              ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 sm:gap-5">
-                  {(nsfwFeedMode === 'search' ? nsfwResults : nsfwPopularList).map((manga, idx) => (
+                  {nsfwPopularList.map((manga, idx) => (
                     <div key={`${manga.sourceName || 'm18'}_${manga.id}_${idx}`} className="relative group">
                       <MangaCard manga={manga} onSelect={onSelectManga} />
                       <span className="absolute top-2 left-2 z-20 px-2 py-0.5 rounded-md text-[9px] font-mono font-black bg-rose-950/90 text-rose-300 border border-rose-500/50 backdrop-blur-md shadow-md pointer-events-none">
@@ -1477,9 +1631,9 @@ export default function ExtensionsView({
                     </div>
                   ))}
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -2082,8 +2236,52 @@ export default function ExtensionsView({
                   </p>
                 </div>
               ) : sourceMangaList.length === 0 ? (
-                <div className="py-20 text-center text-slate-400 text-sm">
-                  No manga found from {browsingSource.activeSubSource?.name || browsingSource.source.name} for this query.
+                <div className="py-16 px-4 text-center space-y-4">
+                  <div className={`inline-flex p-3.5 rounded-2xl border ${
+                    sourceMangaList?.sourceError?.cloudflareBlocked
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
+                      : 'bg-slate-800/70 border-white/10 text-slate-400'
+                  }`}>
+                    <ShieldAlert className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h4 className="text-sm font-bold text-white">
+                      {sourceMangaList?.sourceError?.cloudflareBlocked
+                        ? `${browsingSource.activeSubSource?.name || browsingSource.source.name} requires verification`
+                        : `No results returned from ${browsingSource.activeSubSource?.name || browsingSource.source.name}`}
+                    </h4>
+                    <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+                      {sourceMangaList?.sourceError?.error || 'KuroNeko keeps every source isolated and will not substitute titles from another site.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {(sourceMangaList?.sourceError?.sourceUrl || browsingSource.activeSubSource?.homeUrl || browsingSource.source.sources?.[0]?.homeUrl) && (
+                      <button
+                        type="button"
+                        onClick={() => openSourceWebView(
+                          sourceMangaList?.sourceError?.sourceUrl || browsingSource.activeSubSource?.homeUrl || browsingSource.source.sources?.[0]?.homeUrl,
+                          browsingSource.activeSubSource?.name || browsingSource.source.name
+                        )}
+                        className="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Open in WebView</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSourceBrowse(
+                        browsingSource.source,
+                        browsingSource.mode || 'popular',
+                        browsingSource.activeSubSource,
+                        sourceQuery
+                      )}
+                      className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry {browsingSource.activeSubSource?.name || browsingSource.source.name}</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
@@ -2091,9 +2289,9 @@ export default function ExtensionsView({
                     <MangaCard
                       key={manga.id}
                       manga={manga}
-                      onSelect={(id, cover) => {
+                      onSelect={(id, cover, m) => {
                         setBrowsingSource(null);
-                        onSelectManga(id, cover);
+                        onSelectManga(id, cover, m || manga);
                       }}
                     />
                   ))}
@@ -2239,6 +2437,136 @@ function SourceDeckCard({ extension, showNsfw = false, onOpenBrowse, onTogglePin
         )}
       </div>
 
+    </div>
+  );
+}
+
+function NsfwGroupedResultsView({
+  nsfwQuery,
+  searchingNsfw,
+  nsfwSourceGroups = {},
+  nsfwResults = [],
+  onSelectManga,
+  openSourceWebView,
+  onRetrySource,
+  onBackToTrending = null
+}) {
+  const entries = Object.values(nsfwSourceGroups || {});
+  const totalCount = entries.reduce((sum, g) => sum + (g.items?.length || 0), 0) || nsfwResults.length;
+
+  return (
+    <div className="pt-3 border-t border-rose-500/20 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+        <span className="text-rose-400 font-bold flex items-center gap-1.5">
+          <ShieldAlert className="w-4 h-4 text-rose-400" />
+          <span>18+ GLOBAL SEARCH BY SOURCE FOR "{nsfwQuery}":</span>
+        </span>
+        <div className="flex items-center gap-3">
+          <span className="text-rose-300 font-semibold">{totalCount} titles across {entries.length || 1} enabled sources</span>
+          {onBackToTrending && (
+            <button
+              type="button"
+              onClick={onBackToTrending}
+              className="text-xs text-rose-400 hover:underline cursor-pointer"
+            >
+              ← Back to Enabled Feed
+            </button>
+          )}
+        </div>
+      </div>
+
+      {entries.length === 0 ? (
+        searchingNsfw ? (
+          <div className="py-12 flex flex-col items-center justify-center gap-2">
+            <Loader2 className="w-7 h-7 text-rose-500 animate-spin" />
+            <p className="text-xs text-rose-300 font-mono">Querying your enabled 18+ sources...</p>
+          </div>
+        ) : (
+          <div className="py-10 text-center text-slate-400 text-sm">
+            No enabled 18+ sources returned results. Turn ON 18+ sources above or try another title.
+          </div>
+        )
+      ) : (
+        <div className="space-y-4">
+          {entries.map((group) => {
+            const src = group.source || {};
+            const srcName = src.name || src.id || '18+ Source';
+            const hasItems = Array.isArray(group.items) && group.items.length > 0;
+            const errMeta = group.errorMeta;
+            const cfBlocked = Boolean(errMeta?.cloudflareBlocked);
+            const webUrl = errMeta?.sourceUrl || src.homeUrl || '';
+
+            return (
+              <div key={String(src.id || srcName)} className="rounded-2xl bg-slate-950/75 border border-white/10 p-3.5 sm:p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs sm:text-sm font-bold text-white font-['Outfit']">{srcName}</span>
+                    {group.loading ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-slate-800 text-cyan-300 flex items-center gap-1">
+                        <Loader2 className="w-3 h-3 animate-spin" /> Searching...
+                      </span>
+                    ) : hasItems ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
+                        {group.items.length} results
+                      </span>
+                    ) : cfBlocked ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/35 font-bold">
+                        Cloudflare / Verify
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-slate-800 text-slate-400">
+                        0 results
+                      </span>
+                    )}
+                  </div>
+
+                  {!group.loading && !hasItems && (
+                    <div className="flex items-center gap-1.5">
+                      {webUrl && (
+                        <button
+                          type="button"
+                          onClick={() => openSourceWebView(webUrl, srcName)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Globe className="w-3 h-3" />
+                          <span>WebView</span>
+                        </button>
+                      )}
+                      {onRetrySource && (
+                        <button
+                          type="button"
+                          onClick={() => onRetrySource(src)}
+                          className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {group.loading ? (
+                  <div className="py-4 text-xs text-slate-400 font-mono flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                    <span>Searching {srcName}...</span>
+                  </div>
+                ) : hasItems ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+                    {group.items.map((item, idx) => (
+                      <MangaCard key={`${src.id || srcName}_${item.id}_${idx}`} manga={item} onSelect={onSelectManga} />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 font-mono">
+                    {errMeta?.error || `No titles matched "${nsfwQuery}" on ${srcName}.`}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

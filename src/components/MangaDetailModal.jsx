@@ -19,15 +19,20 @@ import {
   Compass,
   Download,
   Trash2,
-  HardDrive
+  HardDrive,
+  ShieldAlert,
+  Globe,
+  ArrowRightLeft
 } from 'lucide-react';
 import { getFallbackCover, fetchMangaDetails, fetchMangaRecommendations, fetchMangaNews, cleanTitle, decodeHtml, deduplicateChapters, getReliableCoverUrl, fetchLiveCover, isMachineId, unwrapProxyUrl, KNOWN_SERIES_TITLES, isRedundantChapterTitle } from '../services/mangaApi';
+import { searchNsfwSources, searchAllInstalledSources } from '../services/extensionManager';
 import { getReadChaptersForManga } from '../services/storage';
 import { downloadChapterOffline, getDownloadedChaptersForManga, deleteDownloadedChapter } from '../services/downloadManager';
 
 export default function MangaDetailModal({
   mangaId,
   initialCoverUrl = null,
+  initialManga = null,
   onClose,
   onOpenReader,
   onSelectManga,
@@ -60,7 +65,15 @@ export default function MangaDetailModal({
   const [batchProgressText, setBatchProgressText] = useState('');
   const [downloadedOnly, setDownloadedOnly] = useState(false);
   const [downloadErrorMsg, setDownloadErrorMsg] = useState(null);
+  const [showMigrateModal, setShowMigrateModal] = useState(false);
+  const [migrateLoading, setMigrateLoading] = useState(false);
+  const [migrateMatches, setMigrateMatches] = useState([]);
+  const [migrateQuery, setMigrateQuery] = useState('');
   const scrollContainerRef = React.useRef(null);
+  const initialMangaRef = React.useRef(initialManga);
+  useEffect(() => {
+    initialMangaRef.current = initialManga;
+  }, [initialManga]);
 
   const isMountedRef = React.useRef(true);
   const chapterSortRef = React.useRef(chapterSort);
@@ -180,20 +193,61 @@ export default function MangaDetailModal({
   const handleSelectRecommendation = (rec) => {
     if (!rec || !rec.id) return;
     downloadSessionRef.current += 1;
+    initialMangaRef.current = rec;
     setActiveMangaId(rec.id);
     setManga(null);
     setChapters([]);
     setLoading(true);
     setLoadingChapters(true);
     setDownloadErrorMsg(null);
+    setShowMigrateModal(false);
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
       scrollContainerRef.current.scrollTo({ top: 0, behavior: 'instant' });
     }
     if (onSelectManga) {
-      onSelectManga(rec.id, rec.coverUrl || '');
+      onSelectManga(rec.id, rec.coverUrl || '', rec);
     }
     loadMangaData(false, rec.id);
+  };
+
+  const openSourceInWebView = (targetUrl, title) => {
+    if (!targetUrl || typeof window === 'undefined') return;
+    if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
+      window.AndroidBridge.openWebView(targetUrl, title || 'Source Browser');
+      return;
+    }
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleOpenMigratePicker = async (customQ = null) => {
+    const baseTitle = cleanTitle(customQ !== null ? customQ : (manga?.englishTitle || manga?.title || initialMangaRef.current?.title || ''));
+    setMigrateQuery(baseTitle);
+    setShowMigrateModal(true);
+    if (!baseTitle) {
+      setMigrateMatches([]);
+      return;
+    }
+    setMigrateLoading(true);
+    setMigrateMatches([]);
+    try {
+      const isNsfwSeries = Boolean(
+        manga?.isNsfw ||
+        initialMangaRef.current?.isNsfw ||
+        manga?.contentWarning === 'CONTENT_WARNING_NSFW' ||
+        /^(m18|ext):/i.test(String(activeMangaId || ''))
+      );
+      const matches = isNsfwSeries
+        ? await searchNsfwSources(baseTitle)
+        : await searchAllInstalledSources(baseTitle);
+      if (isMountedRef.current) {
+        setMigrateMatches((matches || []).filter(m => m && m.id && m.id !== activeMangaId).slice(0, 30));
+      }
+    } catch {
+      if (isMountedRef.current) setMigrateMatches([]);
+    } finally {
+      if (isMountedRef.current) setMigrateLoading(false);
+    }
   };
 
   // Close modal on Escape key press
@@ -230,10 +284,30 @@ export default function MangaDetailModal({
     fetchMangaDetails(currentId, forceRefresh)
       .then((data) => {
         if (!isMountedRef.current || reqSeq !== loadSeqRef.current) return;
+        const preview = (initialMangaRef.current && String(initialMangaRef.current.id || '') === String(currentId))
+          ? initialMangaRef.current
+          : null;
         if (data) {
-          setManga(data);
-          if (data.chapters && Array.isArray(data.chapters) && data.chapters.length > 0) {
-            const uniqueChapters = deduplicateChapters(data.chapters);
+          const isGenericTitle = (t) => !t || /^(manga|manga series|extension manga|series)$/i.test(String(t).trim());
+          const mergedData = {
+            ...(preview || {}),
+            ...data,
+            id: data.id || currentId,
+            title: !isGenericTitle(data.title) ? data.title : (preview?.title || data.title || 'Manga'),
+            englishTitle: !isGenericTitle(data.englishTitle) ? data.englishTitle : (preview?.englishTitle || preview?.title || data.title),
+            coverUrl: (data.coverUrl && !String(data.coverUrl).startsWith('data:image/svg+xml'))
+              ? data.coverUrl
+              : (preview?.coverUrl || initialCoverUrl || data.coverUrl),
+            sourceName: (data.sourceName && data.sourceName !== 'Extension Source')
+              ? data.sourceName
+              : (preview?.sourceName || data.sourceName || 'Source'),
+            homeUrl: data.homeUrl || preview?.homeUrl || '',
+            mangaUrl: data.mangaUrl || preview?.mangaUrl || '',
+            isNsfw: Boolean(data.isNsfw || preview?.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW' || /^(m18|ext):/i.test(String(currentId))),
+          };
+          setManga(mergedData);
+          if (mergedData.chapters && Array.isArray(mergedData.chapters) && mergedData.chapters.length > 0) {
+            const uniqueChapters = deduplicateChapters(mergedData.chapters);
             const sorted = uniqueChapters.sort((a, b) => {
               const numA = parseFloat(a.chapter);
               const numB = parseFloat(b.chapter);
@@ -245,8 +319,8 @@ export default function MangaDetailModal({
               return 0;
             });
             setChapters(sorted);
-          } else if (!forceRefresh) {
-            // Auto-heal 0-chapter state so user never sees empty synchronized box
+          } else if (!forceRefresh && !mergedData.cloudflareBlocked && !mergedData.error) {
+            // Auto-heal once only when not already explicitly blocked/errored
             loadMangaData(true, currentId);
             return;
           } else {
@@ -265,27 +339,34 @@ export default function MangaDetailModal({
                 return sortDir === 'asc' ? numA - numB : numB - numA;
               });
               setChapters(offlineChapters);
+            } else {
+              setChapters([]);
             }
           }
 
-          // Fetch suggestions & recommendations for this manga
-          setLoadingRecs(true);
-          fetchMangaRecommendations(currentId, data.tags || [])
-            .then(recs => {
-              if (isMountedRef.current && reqSeq === loadSeqRef.current) {
-                setRecommendations(recs || []);
-              }
-            })
-            .catch(() => {
-              if (isMountedRef.current && reqSeq === loadSeqRef.current) setRecommendations([]);
-            })
-            .finally(() => {
-              if (isMountedRef.current && reqSeq === loadSeqRef.current) setLoadingRecs(false);
-            });
+          // Fetch suggestions & recommendations (disabled for explicit 18+ sources so SFW catalog never leaks)
+          if (!mergedData.isNsfw) {
+            setLoadingRecs(true);
+            fetchMangaRecommendations(currentId, mergedData.tags || [], 8, { isNsfw: false })
+              .then(recs => {
+                if (isMountedRef.current && reqSeq === loadSeqRef.current) {
+                  setRecommendations(recs || []);
+                }
+              })
+              .catch(() => {
+                if (isMountedRef.current && reqSeq === loadSeqRef.current) setRecommendations([]);
+              })
+              .finally(() => {
+                if (isMountedRef.current && reqSeq === loadSeqRef.current) setLoadingRecs(false);
+              });
+          } else {
+            setRecommendations([]);
+            setLoadingRecs(false);
+          }
 
           // Fetch latest industry news & release updates for this manga
           setLoadingNews(true);
-          fetchMangaNews(data.englishTitle || data.title, 8)
+          fetchMangaNews(mergedData.englishTitle || mergedData.title, 8)
             .then(news => {
               if (isMountedRef.current && reqSeq === loadSeqRef.current) {
                 setMangaNews(news || []);
@@ -342,6 +423,17 @@ export default function MangaDetailModal({
   useEffect(() => {
     loadMangaData(false);
   }, [loadMangaData]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleWebViewReturned = () => {
+      if (activeMangaId) {
+        loadMangaData(true, activeMangaId);
+      }
+    };
+    window.addEventListener('kuroneko:webview_returned', handleWebViewReturned);
+    return () => window.removeEventListener('kuroneko:webview_returned', handleWebViewReturned);
+  }, [activeMangaId, loadMangaData]);
 
   // Handle sort change
   const toggleSort = () => {
@@ -533,13 +625,16 @@ export default function MangaDetailModal({
                   {/* Cover Art */}
                   <div className="w-32 sm:w-44 flex-shrink-0 rounded-2xl overflow-hidden shadow-2xl border border-white/10 aspect-[3/4.2] bg-slate-950 mx-auto sm:mx-0">
                     <img
-                      src={getReliableCoverUrl(manga?.title, initialCoverUrl || manga?.coverUrl)}
+                      src={getReliableCoverUrl(manga?.title, initialCoverUrl || manga?.coverUrl, {
+                        isNsfw: Boolean(manga?.isNsfw || manga?.contentWarning === 'CONTENT_WARNING_NSFW'),
+                      })}
                       alt={manga.title}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                       onError={async (e) => {
                         const target = e.target;
                         const title = manga.englishTitle || manga.title;
+                        const isNsfwSeries = Boolean(manga.isNsfw || manga.contentWarning === 'CONTENT_WARNING_NSFW');
 
                         if (target.dataset.fallbackApplied === 'true') {
                           return;
@@ -561,11 +656,13 @@ export default function MangaDetailModal({
                           }
                         }
 
-                        // Step 3: Try verified known cover
-                        const reliable = getReliableCoverUrl(title, null);
-                        if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
-                          target.src = reliable;
-                          return;
+                        // Step 3: Try verified known cover (SFW catalog only)
+                        if (!isNsfwSeries) {
+                          const reliable = getReliableCoverUrl(title, null, { isNsfw: false });
+                          if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
+                            target.src = reliable;
+                            return;
+                          }
                         }
 
                         // Step 4: Try Weserv CDN image proxy for cross-origin loading
@@ -578,15 +675,17 @@ export default function MangaDetailModal({
                           }
                         }
 
-                        // Step 5: Live AniList cover lookup
+                        // Step 5: Live AniList cover lookup (SFW only so NSFW covers never swap)
                         target.dataset.fallbackApplied = 'true';
-                        try {
-                          const live = await fetchLiveCover(title);
-                          if (live && live !== target.src) {
-                            target.src = live;
-                            return;
-                          }
-                        } catch {}
+                        if (!isNsfwSeries) {
+                          try {
+                            const live = await fetchLiveCover(title);
+                            if (live && live !== target.src) {
+                              target.src = live;
+                              return;
+                            }
+                          } catch {}
+                        }
 
                         target.src = getFallbackCover(manga.title, manga.author);
                       }}
@@ -1028,23 +1127,33 @@ export default function MangaDetailModal({
                       <span className="text-xs">Fetching English chapters...</span>
                     </div>
                   ) : filteredChapters.length === 0 ? (
-                    <div className="py-12 px-4 text-center space-y-3">
-                      <div className="inline-flex p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400">
-                        <Layers className="w-6 h-6 animate-pulse" />
+                    <div className="py-10 px-4 text-center space-y-3">
+                      <div className={`inline-flex p-3 rounded-2xl border ${
+                        manga.cloudflareBlocked
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-400'
+                          : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-400'
+                      }`}>
+                        {manga.cloudflareBlocked ? (
+                          <ShieldAlert className="w-6 h-6 text-amber-400" />
+                        ) : (
+                          <Layers className="w-6 h-6 animate-pulse" />
+                        )}
                       </div>
                       <p className="text-sm font-semibold text-white">
                         {downloadedOnly
                           ? 'No downloaded chapters for this series yet'
                           : chapterSearch
                             ? `No chapters matching "${chapterSearch}"`
-                            : 'Chapters are being synchronized from primary sources...'}
+                            : manga.cloudflareBlocked
+                              ? `${manga.sourceName || 'Source'} requested Cloudflare verification`
+                              : `No chapters loaded from ${manga.sourceName || 'selected source'}`}
                       </p>
-                      <p className="text-xs text-slate-400 max-w-sm mx-auto">
+                      <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
                         {downloadedOnly
                           ? 'Turn off "Downloaded Only" or tap the download button on any chapter to save it offline.'
                           : chapterSearch
                             ? 'Try a different chapter number or query.'
-                            : 'Click below to pull chapters directly from Thunder Scans, Asura, and WeebCentral.'}
+                            : (manga.error || `KuroNeko respects your selected source (${manga.sourceName || 'Source'}) and will not substitute a different manga or source automatically.`)}
                       </p>
                       {downloadedOnly ? (
                         <button
@@ -1055,18 +1164,40 @@ export default function MangaDetailModal({
                           <span>Show All Chapters</span>
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChapterSearch('');
-                            loadMangaData(true);
-                          }}
-                          disabled={isRefreshing}
-                          className="px-4 py-2 rounded-xl text-xs font-bold btn-holo text-white shadow-md inline-flex items-center gap-2 cursor-pointer"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                          <span>{isRefreshing ? 'Scanning Feeds...' : 'Force Refresh Chapters'}</span>
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          {(manga.mangaUrl || manga.homeUrl) && (
+                            <button
+                              type="button"
+                              onClick={() => openSourceInWebView(manga.mangaUrl || manga.homeUrl, manga.sourceName || manga.title)}
+                              className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 shadow-md inline-flex items-center gap-2 cursor-pointer"
+                            >
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>{manga.cloudflareBlocked ? 'Verify in WebView' : 'Open in WebView'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChapterSearch('');
+                              loadMangaData(true);
+                            }}
+                            disabled={isRefreshing}
+                            className="px-4 py-2 rounded-xl text-xs font-bold btn-holo text-white shadow-md inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                            <span>{isRefreshing ? 'Checking Source...' : `Retry ${manga.sourceName || 'Source'}`}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMigratePicker()}
+                            className="px-4 py-2 rounded-xl text-xs font-bold bg-white/5 hover:bg-white/10 text-slate-200 border border-white/15 inline-flex items-center gap-2 cursor-pointer"
+                          >
+                            <ArrowRightLeft className="w-3.5 h-3.5 text-cyan-400" />
+                            <span>Search Another Source</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                   ) : (
@@ -1288,7 +1419,8 @@ export default function MangaDetailModal({
                 </section>
               )}
 
-              {/* Recommendations / Suggestions Section */}
+              {/* Recommendations / Suggestions Section (never render SFW recommendations under 18+ source series) */}
+              {(!manga.isNsfw || recommendations.length > 0) && (
               <section className="p-4 sm:p-6 sm:px-8 bg-[#080a0f] space-y-4 pb-20 sm:pb-24">
                 <div className="flex items-center justify-between border-t border-white/5 pt-6">
                   <div className="flex items-center gap-2">
@@ -1316,7 +1448,7 @@ export default function MangaDetailModal({
                       >
                         <div className="relative aspect-[3/4] rounded-xl overflow-hidden bg-slate-950 border border-white/5 shadow-md">
                           <img
-                            src={getReliableCoverUrl(rec.title, rec.coverUrl)}
+                            src={getReliableCoverUrl(rec.title, rec.coverUrl, { isNsfw: Boolean(rec.isNsfw) })}
                             alt={rec.title}
                             loading="lazy"
                             referrerPolicy="no-referrer"
@@ -1325,19 +1457,23 @@ export default function MangaDetailModal({
                               const target = e.target;
                               const title = rec.englishTitle || rec.title;
                               if (target.dataset.fallbackApplied === 'true') return;
-                              const reliable = getReliableCoverUrl(title, null);
-                              if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
-                                target.src = reliable;
-                                return;
-                              }
-                              target.dataset.fallbackApplied = 'true';
-                              try {
-                                const live = await fetchLiveCover(title);
-                                if (live && live !== target.src) {
-                                  target.src = live;
+                              if (!rec.isNsfw) {
+                                const reliable = getReliableCoverUrl(title, null, { isNsfw: false });
+                                if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
+                                  target.src = reliable;
                                   return;
                                 }
-                              } catch {}
+                              }
+                              target.dataset.fallbackApplied = 'true';
+                              if (!rec.isNsfw) {
+                                try {
+                                  const live = await fetchLiveCover(title);
+                                  if (live && live !== target.src) {
+                                    target.src = live;
+                                    return;
+                                  }
+                                } catch {}
+                              }
                               target.src = getFallbackCover(rec.title);
                             }}
                           />
@@ -1359,9 +1495,90 @@ export default function MangaDetailModal({
                   </div>
                 ) : null}
               </section>
+              )}
             </>
           )}
         </div>
+
+        {/* Manual Source Search / Migration Drawer (User Always Chooses Exact Match) */}
+        {showMigrateModal && (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <div className="w-full max-w-2xl max-h-[84vh] bg-[#0c101d] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-slate-900/90">
+                <div className="flex items-center gap-2 text-sm font-bold text-white font-['Outfit']">
+                  <ArrowRightLeft className="w-4 h-4 text-cyan-400" />
+                  <span>Search Across Enabled Sources</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMigrateModal(false)}
+                  className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-600 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleOpenMigratePicker(migrateQuery);
+                }}
+                className="p-3 border-b border-white/10 flex items-center gap-2 bg-slate-950/70"
+              >
+                <input
+                  type="text"
+                  value={migrateQuery}
+                  onChange={(e) => setMigrateQuery(e.target.value)}
+                  placeholder="Title to search across your enabled sources..."
+                  className="flex-1 bg-slate-900 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  Search
+                </button>
+              </form>
+              <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                {migrateLoading ? (
+                  <div className="py-12 flex flex-col items-center gap-2 text-slate-400 text-xs">
+                    <Loader2 className="w-6 h-6 animate-spin text-cyan-400" />
+                    <span>Searching your enabled sources...</span>
+                  </div>
+                ) : migrateMatches.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    No matching titles found across your enabled sources. Enable more sources in the Sources tab and try again.
+                  </div>
+                ) : (
+                  migrateMatches.map((cand, idx) => (
+                    <button
+                      key={`${cand.sourceName || 'src'}_${cand.id}_${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setShowMigrateModal(false);
+                        handleSelectRecommendation(cand);
+                      }}
+                      className="w-full p-2.5 rounded-xl bg-slate-900/70 hover:bg-slate-800 border border-white/10 hover:border-cyan-400/50 flex items-center gap-3 text-left transition-all cursor-pointer"
+                    >
+                      <img
+                        src={getReliableCoverUrl(cand.title, cand.coverUrl, { isNsfw: Boolean(cand.isNsfw) })}
+                        alt={cand.title}
+                        className="w-11 h-16 rounded-lg object-cover bg-slate-950 flex-shrink-0"
+                        referrerPolicy="no-referrer"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-bold text-white truncate">{cand.englishTitle || cand.title}</div>
+                        <div className="text-[11px] font-mono text-cyan-300 mt-0.5">{cand.sourceName || 'Source'}</div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold flex-shrink-0">
+                        Switch
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

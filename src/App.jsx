@@ -160,10 +160,12 @@ export default function App() {
   // Modals & Reader
   const [selectedMangaId, setSelectedMangaId] = useState(null);
   const [selectedMangaCover, setSelectedMangaCover] = useState('');
+  const [selectedMangaPreview, setSelectedMangaPreview] = useState(null);
 
-  const handleOpenMangaDetails = useCallback((id, coverUrl = '') => {
+  const handleOpenMangaDetails = useCallback((id, coverUrl = '', mangaMeta = null) => {
     setSelectedMangaId(id);
-    setSelectedMangaCover(coverUrl);
+    setSelectedMangaCover(coverUrl || mangaMeta?.coverUrl || '');
+    setSelectedMangaPreview(mangaMeta && typeof mangaMeta === 'object' ? mangaMeta : null);
   }, []);
 
   const scrollToCatalog = useCallback(() => {
@@ -1162,7 +1164,7 @@ export default function App() {
           {activeTab === 'library' && (
             <LibraryView
               bookmarks={bookmarks}
-              onSelectManga={(id, cover) => handleOpenMangaDetails(id, cover || bookmarks[id]?.coverUrl)}
+              onSelectManga={(id, cover, m) => handleOpenMangaDetails(id, cover || bookmarks[id]?.coverUrl, m || bookmarks[id])}
               onOpenReader={handleOpenReader}
               onRemoveBookmark={handleRemoveBookmark}
               onUpdateStatus={handleSetBookmark}
@@ -1198,9 +1200,11 @@ export default function App() {
           <MangaDetailModal
             mangaId={selectedMangaId}
             initialCoverUrl={selectedMangaCover}
+            initialManga={selectedMangaPreview}
             onClose={() => {
               setSelectedMangaId(null);
               setSelectedMangaCover('');
+              setSelectedMangaPreview(null);
             }}
             onOpenReader={handleOpenReader}
             onSelectManga={handleOpenMangaDetails}

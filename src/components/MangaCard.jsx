@@ -49,11 +49,11 @@ function MangaCard({
       role="button"
       tabIndex={0}
       onMouseMove={handleMouseMove}
-      onClick={() => onSelect(manga.id, manga.coverUrl)}
+      onClick={() => onSelect(manga.id, manga.coverUrl, manga)}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onSelect(manga.id, manga.coverUrl);
+          onSelect(manga.id, manga.coverUrl, manga);
         }
       }}
       className="group relative flex flex-col bg-[#0b0e18] hover:bg-[#121626] rounded-xl overflow-hidden border border-white/[0.08] hover:border-rose-500/50 transition-all duration-300 hover:shadow-2xl hover:shadow-black/80 hover:-translate-y-1.5 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
@@ -113,11 +113,15 @@ function MangaCard({
               return;
             }
 
-            // Step 3: Try verified known cover
-            const reliable = getReliableCoverUrl(title, null);
-            if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
-              target.src = reliable;
-              return;
+            const isNsfwSeries = Boolean(manga.isNsfw || manga.contentWarning === 'CONTENT_WARNING_NSFW' || /^(m18|ext):/i.test(String(manga.id || '')));
+
+            // Step 3: Try verified known cover (SFW catalog only)
+            if (!isNsfwSeries) {
+              const reliable = getReliableCoverUrl(title, null, { isNsfw: false });
+              if (reliable && target.src !== reliable && !reliable.startsWith('data:')) {
+                target.src = reliable;
+                return;
+              }
             }
 
             // Step 4: Try Weserv CDN image proxy for cross-origin loading
@@ -129,15 +133,17 @@ function MangaCard({
               }
             }
 
-            // Step 5: Real-time dynamic fetch from AniList / MangaDex API
+            // Step 5: Real-time dynamic fetch from AniList / MangaDex API (skip for explicit 18+ source items to avoid wrong SFW cover swaps)
             target.dataset.fallbackApplied = 'true';
-            try {
-              const live = await fetchLiveCover(title);
-              if (live && live !== target.src) {
-                target.src = live;
-                return;
-              }
-            } catch {}
+            if (!isNsfwSeries) {
+              try {
+                const live = await fetchLiveCover(title);
+                if (live && live !== target.src) {
+                  target.src = live;
+                  return;
+                }
+              } catch {}
+            }
 
             // Step 6: Stylized bespoke typographic manga cover (real title, never machine ID)
             target.src = getFallbackCover(manga.title, manga.author);
