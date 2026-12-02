@@ -1114,6 +1114,166 @@ async function fetchMangaDexSourceManga(mode = 'popular', query = '', showNsfw =
   }
 }
 
+function parseToonilyListingHtmlClient(html = '', baseHome = 'https://toonily.com') {
+  if (!html || typeof html !== 'string') return [];
+  const items = [];
+  const seenTokens = new Set();
+
+  const pushCard = (rawHref, imgTag, rawTitleCandidate, blockHtml = '') => {
+    if (items.length >= 28) return;
+    const mangaUrl = resolveExtensionUrl(rawHref, baseHome);
+    if (!mangaUrl) return;
+    let uHost = '';
+    try {
+      uHost = new URL(mangaUrl).hostname.toLowerCase();
+    } catch {
+      return;
+    }
+    if (uHost !== 'toonily.com' && !uHost.endsWith('.toonily.com')) return;
+    if (/\/chapter[-_0-9]/i.test(mangaUrl)) return;
+    if (/\/(genre|tag|author|artist|login|register|wp-admin|wp-content|category|user|about|contact)\b/i.test(mangaUrl)) return;
+
+    const refMatch = mangaUrl.match(/\/(webtoon|serie|manga)\/([^/?#]+)/i);
+    if (!refMatch) return;
+    const section = refMatch[1].toLowerCase();
+    const slug = refMatch[2];
+    const token = section === 'webtoon' ? slug : `${section}~${slug}`;
+    if (!slug || seenTokens.has(token)) return;
+    seenTokens.add(token);
+
+    const coverUrl = extractImageFromTag(imgTag, baseHome);
+    if (coverUrl && /logo|favicon|avatar|spinner|1x1/i.test(coverUrl)) return;
+
+    const rawText = String(rawTitleCandidate || slug.replace(/[-_]+/g, ' ')).replace(/<[^>]+>/g, ' ').trim();
+    const title = cleanTitle(decodeHtml(rawText));
+    if (!title || title.length < 2) return;
+
+    const chMatch = blockHtml.match(/class=["'][^"']*(?:chapter|font-meta)[^"']*["'][^>]*>[\s\S]{0,200}?(?:chapter|ch\.?|ep\.?)\s*([0-9]+(?:\.[0-9]+)?)/i)
+      || blockHtml.match(/<a[^>]+href=["'][^"']*\/chapter[-_]([0-9]+(?:\.[0-9]+)?)[^"']*["']/i);
+    const latestChapter = chMatch?.[1] || null;
+
+    items.push({
+      id: `toonily:${token}`,
+      rawId: slug,
+      title,
+      englishTitle: title,
+      coverUrl: coverUrl || getFallbackCover(title),
+      rawCoverUrl: coverUrl || '',
+      sourceName: 'Toonily',
+      homeUrl: baseHome,
+      mangaUrl,
+      status: /completed/i.test(blockHtml) ? 'Completed' : 'Ongoing',
+      score: '9.5',
+      latestChapter,
+      tags: ['18+ Adult', 'Webtoon'],
+      contentWarning: 'CONTENT_WARNING_NSFW',
+      isNsfw: true,
+    });
+  };
+
+  const cardBlocks = html.split(/<div[^>]+class=["'][^"']*(?:page-item-detail|c-tabs-item__content|manga__item|item-thumb|row\s+c-tabs-item)[^"']*["'][^>]*>/i).slice(1);
+  for (const rawBlock of cardBlocks) {
+    if (items.length >= 28) break;
+    const block = rawBlock.slice(0, 3000);
+    const imgTag = block.match(/<img\b[^>]*>/i)?.[0] || '';
+    const links = [...block.matchAll(/<a\b[^>]*href=["']([^"']+)["']([^>]*)>([\s\S]{0,400}?)<\/a>/gi)];
+    const pref = links.find(l => /\/(?:webtoon|serie|manga)\/[^/]+\/?$/i.test(l[1]))
+      || links.find(l => /\/(?:webtoon|serie|manga)\//i.test(l[1]) && !/\/chapter/i.test(l[1]));
+    if (!pref) continue;
+    const headingMatch = block.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i);
+    const titleAttrMatch = pref[2]?.match(/\btitle=["']([^"']+)["']/i);
+    const altMatch = imgTag.match(/\balt=["']([^"']+)["']/i);
+    pushCard(pref[1], imgTag, headingMatch?.[1] || titleAttrMatch?.[1] || pref[3] || altMatch?.[1], block);
+  }
+
+  return items;
+}
+
+export async function fetchToonilySourceManga(mode = 'popular', query = '') {
+  const q = String(query || '').trim();
+  const baseHome = 'https://toonily.com';
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+  const action = q ? 'search' : (mode === 'latest' ? 'latest' : 'popular');
+  const targetUrl = q
+    ? `${baseHome}/?s=${encodeURIComponent(q)}&post_type=wp-manga`
+    : mode === 'latest'
+      ? `${baseHome}/webtoons/?m_orderby=latest`
+      : `${baseHome}/webtoons/?m_orderby=views`;
+
+  let cloudflareBlocked = false;
+  let lastError = '';
+
+  const tryBackendToonily = async () => {
+    const baseUrl = getApiBaseUrl();
+    const qs = `action=${action}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
+    const endpoints = baseUrl
+      ? [`${baseUrl}/api/toonily?${qs}`]
+      : [`/api/toonily?${qs}`, `/.netlify/functions/toonily?${qs}`];
+
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!res.ok) continue;
+        const payload = await res.json();
+        if (payload && Array.isArray(payload.items) && payload.items.length > 0) {
+          return payload.items.map(item => ({
+            ...item,
+            coverUrl: item.rawCoverUrl && !baseUrl ? item.rawCoverUrl : (item.coverUrl && baseUrl && item.coverUrl.startsWith('/api/') ? `${baseUrl}${item.coverUrl}` : item.coverUrl),
+          }));
+        }
+        if (payload?.cloudflareBlocked) cloudflareBlocked = true;
+        if (payload?.error) lastError = payload.error;
+      } catch {}
+    }
+
+    try {
+      const srv = await fetchBackendSourceCatalog('toonily', mode, q, `&homeUrl=${encodeURIComponent(baseHome)}`, 6500);
+      if (srv && srv.items.length > 0) return srv.items;
+      if (srv?.cloudflareBlocked) cloudflareBlocked = true;
+      if (srv?.error && !lastError) lastError = srv.error;
+    } catch {}
+    return null;
+  };
+
+  if (!hasNativeBridge) {
+    const srvItems = await tryBackendToonily();
+    if (srvItems && srvItems.length > 0) return srvItems;
+  }
+
+  try {
+    const page = await fetchClientPage(targetUrl, {
+      referer: `${baseHome}/`,
+      headers: { Cookie: 'toonily-mature=1' },
+      timeoutMs: 7000,
+    });
+    if (page.ok && page.html) {
+      const parsed = parseToonilyListingHtmlClient(page.html, baseHome);
+      if (parsed.length > 0) return parsed;
+    } else {
+      if (page.cloudflareBlocked) cloudflareBlocked = true;
+      if (page.error) lastError = page.error;
+    }
+  } catch (err) {
+    console.warn('fetchToonilySourceManga client error:', err);
+    lastError = err?.message || lastError;
+  }
+
+  if (hasNativeBridge) {
+    const srvItems = await tryBackendToonily();
+    if (srvItems && srvItems.length > 0) return srvItems;
+  }
+
+  return withSourceError([], {
+    sourceId: 'toonily',
+    sourceName: 'Toonily',
+    sourceUrl: targetUrl,
+    cloudflareBlocked,
+    error: lastError || (cloudflareBlocked
+      ? 'Toonily requested Cloudflare verification. Open Toonily in WebView to pass check, then retry.'
+      : 'No results returned from Toonily.'),
+  });
+}
+
 export async function fetchManga18fxSourceManga(mode = 'popular', query = '') {
   const q = String(query || '').trim();
   const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
@@ -1812,9 +1972,12 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
     return await fetchAniListNsfwSourceManga(mode, q);
   }
 
-  // 2. MangaDex (18+) & Manga18fx
+  // 2. MangaDex (18+), Toonily & Manga18fx
   if (id === 'mangadex_nsfw' || metaName === 'mangadex (18+)') {
     return await fetchMangaDexSourceManga(mode, q, true, true);
+  }
+  if (id === 'toonily' || id.includes('toonily') || metaHome.includes('toonily.com')) {
+    return await fetchToonilySourceManga(mode, q);
   }
   if (id.includes('manga18') || id === 'manga18fx' || metaHome.includes('manga18fx')) {
     return await fetchManga18fxSourceManga(mode, q);

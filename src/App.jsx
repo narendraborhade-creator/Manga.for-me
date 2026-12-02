@@ -15,7 +15,7 @@ const ExtensionsView = lazy(() => import('./components/ExtensionsView'));
 const UpdatesView = lazy(() => import('./components/UpdatesView'));
 const MoreView = lazy(() => import('./components/MoreView'));
 const ResponsiveHeroBanner = lazy(() => import('./components/ui/responsive-hero-banner'));
-import { getInstalledExtensions, isNsfwAllowed, setNsfwAllowed } from './services/extensionManager';
+import { getInstalledExtensions, isNsfwAllowed, setNsfwAllowed, fetchToonilySourceManga } from './services/extensionManager';
 import logoImg from './assets/logo.png';
 
 import { 
@@ -88,6 +88,7 @@ const SOURCES = [
   { id: 'MangaKakalot', label: 'MangaKakalot', badge: 'Classic Archive' },
   { id: 'Webtoon', label: 'Webtoons', badge: 'Full-Color' },
   { id: 'MangaPill', label: 'MangaPill', badge: 'Mirror CDN' },
+  { id: 'Toonily', label: 'Toonily', badge: '18+ Webtoon' },
 ];
 
 function matchesSource(manga, filterSource) {
@@ -97,6 +98,8 @@ function matchesSource(manga, filterSource) {
   const src = (
     manga.sourceName || (
       manga.id?.startsWith('kat:') ? 'MangaKatana' :
+      manga.id?.startsWith('toonily:') ? 'Toonily' :
+      manga.id?.startsWith('m18:') ? 'Manga18fx' :
       manga.id?.startsWith('flame:') ? 'Flame Comics' :
       manga.id?.startsWith('thunder:') ? 'Thunder Scans' :
       manga.id?.startsWith('asura:') ? 'Asura Scans' :
@@ -220,6 +223,10 @@ export default function App() {
   const [mangaNews, setMangaNews] = useState([]);
   const [loadingManga, setLoadingManga] = useState(true);
   const [searchingManga, setSearchingManga] = useState(false);
+  const [directSourceItems, setDirectSourceItems] = useState([]);
+  const [loadingDirectSource, setLoadingDirectSource] = useState(false);
+  const [directSourceError, setDirectSourceError] = useState(null);
+  const [directSourceReloadTick, setDirectSourceReloadTick] = useState(0);
 
   // Refresh Storage Data
   const refreshStorageData = useCallback(() => {
@@ -378,7 +385,7 @@ export default function App() {
 
   // Handle Search Debounce
   useEffect(() => {
-    if (!searchQuery.trim() && selectedGenre === 'All') {
+    if (selectedSource === 'Toonily' || (!searchQuery.trim() && selectedGenre === 'All')) {
       setSearchMangaList((prev) => (prev.length > 0 ? [] : prev));
       return;
     }
@@ -393,7 +400,48 @@ export default function App() {
     }, 450);
 
     return () => clearTimeout(timer);
-  }, [searchQuery, selectedGenre]);
+  }, [searchQuery, selectedGenre, selectedSource]);
+
+  // Direct Live Source Browse (Toonily) from Website & App Browse Bar
+  useEffect(() => {
+    if (selectedSource !== 'Toonily') {
+      setDirectSourceItems([]);
+      setLoadingDirectSource(false);
+      setDirectSourceError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const delayMs = searchQuery.trim() ? 350 : 0;
+    const timer = setTimeout(async () => {
+      setLoadingDirectSource(true);
+      setDirectSourceError(null);
+      try {
+        const q = searchQuery.trim() || (selectedGenre !== 'All' ? selectedGenre : '');
+        const list = await fetchToonilySourceManga(q ? 'search' : 'popular', q);
+        if (cancelled) return;
+        setDirectSourceItems(Array.isArray(list) ? list : []);
+        setDirectSourceError(list?.sourceError || null);
+      } catch (err) {
+        if (cancelled) return;
+        setDirectSourceItems([]);
+        setDirectSourceError({
+          sourceId: 'toonily',
+          sourceName: 'Toonily',
+          sourceUrl: 'https://toonily.com/',
+          cloudflareBlocked: false,
+          error: err?.message || 'Could not load catalog from Toonily.',
+        });
+      } finally {
+        if (!cancelled) setLoadingDirectSource(false);
+      }
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [selectedSource, searchQuery, selectedGenre, directSourceReloadTick]);
 
   // Bookmarking handlers
   const handleToggleBookmark = useCallback((manga) => {
@@ -582,11 +630,14 @@ export default function App() {
 
         {/* --------------------- TAB 1: MANGA HUB --------------------- */}
         {activeTab === 'manga' && (() => {
+          const isDirectWebSource = selectedSource === 'Toonily';
           const isFilterActive = selectedGenre !== 'All' || selectedSource !== 'All' || Boolean(searchQuery.trim());
           const isSearching = Boolean(searchQuery.trim()) || selectedGenre !== 'All' || selectedSource !== 'All';
-          const effectiveSearchList = (Boolean(searchQuery.trim()) || selectedGenre !== 'All')
-            ? searchMangaList
-            : (allMangaList.length > 0 ? allMangaList : [...popularManga, ...latestManga, ...topRatedManga]);
+          const effectiveSearchList = isDirectWebSource
+            ? directSourceItems
+            : ((Boolean(searchQuery.trim()) || selectedGenre !== 'All')
+                ? searchMangaList
+                : (allMangaList.length > 0 ? allMangaList : [...popularManga, ...latestManga, ...topRatedManga]));
           const displayedMatchingCount = isSearching
             ? effectiveSearchList.filter((m) => matchesSource(m, selectedSource)).length
             : (
@@ -1089,24 +1140,66 @@ export default function App() {
                     </button>
                   </div>
 
-                  {searchingManga ? (
+                  {(searchingManga || (isDirectWebSource && loadingDirectSource)) ? (
                     <div className="py-24 flex flex-col items-center justify-center gap-2">
                       <Loader2 className="w-8 h-8 text-rose-500 animate-spin" />
-                      <p className="text-xs text-slate-400">Searching Keiyoushi & Multi-Source Library...</p>
+                      <p className="text-xs text-slate-400">
+                        {isDirectWebSource
+                          ? 'Fetching titles from Toonily (https://toonily.com/)...'
+                          : 'Searching Keiyoushi & Multi-Source Library...'}
+                      </p>
                     </div>
                   ) : effectiveSearchList.filter((m) => matchesSource(m, selectedSource)).length === 0 ? (
-                    <div className="py-24 text-center text-slate-400 text-sm">
-                      <p>No manga found matching the active filters.</p>
-                      <button
-                        onClick={() => {
-                          setSearchQuery('');
-                          setSelectedGenre('All');
-                          setSelectedSource('All');
-                        }}
-                        className="mt-3 px-4 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-xs font-semibold hover:bg-cyan-500/30 transition-all cursor-pointer"
-                      >
-                        Clear Active Filters
-                      </button>
+                    <div className="py-20 px-4 text-center text-slate-400 text-sm space-y-3">
+                      <p className="font-medium text-slate-200">
+                        {isDirectWebSource && directSourceError?.cloudflareBlocked
+                          ? 'Toonily requested Cloudflare verification.'
+                          : (isDirectWebSource && directSourceError?.error)
+                            ? directSourceError.error
+                            : 'No manga found matching the active filters.'}
+                      </p>
+                      {isDirectWebSource && (
+                        <p className="text-xs text-slate-400 max-w-md mx-auto">
+                          KuroNeko keeps Toonily isolated to its own catalog so SFW titles are never substituted silently.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {isDirectWebSource && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const target = directSourceError?.sourceUrl || 'https://toonily.com/';
+                                if (typeof window !== 'undefined' && window.AndroidBridge?.openWebView) {
+                                  window.AndroidBridge.openWebView(target, 'Toonily');
+                                } else if (typeof window !== 'undefined') {
+                                  window.open(target, '_blank', 'noopener,noreferrer');
+                                }
+                              }}
+                              className="px-4 py-1.5 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-semibold hover:bg-rose-500/30 transition-all cursor-pointer"
+                            >
+                              Open Toonily in WebView
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDirectSourceReloadTick((n) => n + 1)}
+                              className="px-4 py-1.5 rounded-xl bg-white/5 border border-white/15 text-slate-200 text-xs font-semibold hover:bg-white/10 transition-all cursor-pointer"
+                            >
+                              Retry Toonily
+                            </button>
+                          </>
+                        )}
+                        <button
+                          onClick={() => {
+                            setSearchQuery('');
+                            setSelectedGenre('All');
+                            setSelectedSource('All');
+                          }}
+                          className="px-4 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-xs font-semibold hover:bg-cyan-500/30 transition-all cursor-pointer"
+                        >
+                          Clear Active Filters
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 sm:gap-5">

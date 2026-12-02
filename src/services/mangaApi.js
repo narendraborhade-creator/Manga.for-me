@@ -1323,7 +1323,7 @@ export function getReliableCoverUrl(title, currentUrl, options = {}) {
       !isKnownBrokenUrl(unwrapped)
     ) {
       validCurrent = currentUrl;
-      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|manhwa18|hentai|imhentai|asmhentai|bato|wp-content/i.test(unwrapped);
+      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|manhwa18|hentai|imhentai|asmhentai|bato|wp-content/i.test(unwrapped);
       if (isNsfw || hasExternalNsfwHost) {
         if (typeof window !== 'undefined' && (window.location.hostname.includes('github.io') || !getApiBaseUrl())) {
           return unwrapped;
@@ -2295,6 +2295,90 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
     };
   }
 
+  // Dedicated Toonily (WordPress Madara) resolution — strict source isolation, never falls back to SFW
+  if (String(mangaId || '').toLowerCase().startsWith('toonily:')) {
+    const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+    let clientItem = null;
+
+    const tryServerToonily = async () => {
+      const apiBase = getApiBaseUrl();
+      const endpoints = apiBase
+        ? [`${apiBase}/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`, `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`]
+        : [
+            `/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`,
+            `/.netlify/functions/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`,
+            `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`,
+          ];
+      for (const ep of endpoints) {
+        try {
+          const res = await fetch(ep, { signal: AbortSignal.timeout(7000) });
+          if (!res.ok) continue;
+          const srv = await res.json();
+          if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+            return srv;
+          }
+          if (srv && !clientItem) clientItem = srv;
+          else if (srv && srv.cloudflareBlocked && clientItem && !clientItem.cloudflareBlocked) {
+            clientItem = { ...clientItem, ...srv, cloudflareBlocked: true };
+          }
+        } catch {}
+      }
+      return null;
+    };
+
+    if (!hasNativeBridge) {
+      const srv = await tryServerToonily();
+      if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+        setClientCached(cacheKey, srv);
+        return srv;
+      }
+    }
+
+    clientItem = await fetchToonilyDetailsClient(mangaId);
+    if (clientItem && Array.isArray(clientItem.chapters) && clientItem.chapters.length > 0) {
+      setClientCached(cacheKey, clientItem);
+      return clientItem;
+    }
+
+    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.getLiveMangaDetails === 'function') {
+      try {
+        const liveJson = window.AndroidBridge.getLiveMangaDetails(mangaId, clientItem?.title || '');
+        if (liveJson) {
+          const parsed = typeof liveJson === 'string' ? JSON.parse(liveJson) : liveJson;
+          if (parsed && Array.isArray(parsed.chapters) && parsed.chapters.length > 0) {
+            const merged = { ...(clientItem || {}), ...parsed, id: mangaId, sourceName: 'Toonily', contentWarning: 'CONTENT_WARNING_NSFW', isNsfw: true };
+            setClientCached(cacheKey, merged);
+            return merged;
+          }
+        }
+      } catch {}
+    }
+
+    if (hasNativeBridge) {
+      const srv = await tryServerToonily();
+      if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+        setClientCached(cacheKey, srv);
+        return srv;
+      }
+    }
+
+    const fallbackSeriesUrl = resolveToonilySeriesUrlClient(mangaId);
+    const fallbackSlug = String(mangaId).replace(/^toonily:(?:serie~|manga~)?/i, '').replace(/\/+$/, '').trim();
+    return clientItem || {
+      id: mangaId,
+      rawId: fallbackSlug,
+      title: cleanTitle(fallbackSlug.replace(/[-_]+/g, ' ')) || 'Toonily Series',
+      sourceName: 'Toonily',
+      homeUrl: 'https://toonily.com',
+      mangaUrl: fallbackSeriesUrl,
+      contentWarning: 'CONTENT_WARNING_NSFW',
+      isNsfw: true,
+      chapters: [],
+      totalChapters: 0,
+      error: 'Could not load chapters from Toonily.',
+    };
+  }
+
   if (String(mangaId || '').startsWith('m18:') || String(mangaId || '').startsWith('manga18:')) {
     const slug = String(mangaId).replace(/^m18:|^manga18:|^manga18fx:/i, '').replace(/\/+$/, '').trim();
     const m18Item = await fetchManga18fxDetailsClient(mangaId);
@@ -2355,7 +2439,7 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
 
   const rawId = String(mangaId || '').replace(/^wc:|^wc_/i, '');
   const wcPrefixed = `wc:${rawId}`;
-  const isExternalTypedId = /^(anilist|m18|manga18|manga18fx|ext|md|mangadex|kat|wc):/i.test(String(mangaId || ''));
+  const isExternalTypedId = /^(anilist|m18|manga18|manga18fx|toonily|ext|md|mangadex|kat|wc):/i.test(String(mangaId || ''));
 
   const fallbackItem = FALLBACK_MANGA_CATALOG.find(
     (m) => m.id === mangaId || m.id === rawId || m.id === wcPrefixed ||
@@ -2562,6 +2646,152 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
   }
 }
 
+export function resolveToonilySeriesUrlClient(mangaIdOrUrl = '') {
+  const raw = String(mangaIdOrUrl || '').trim();
+  if (!raw) return 'https://toonily.com/';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const cleaned = raw.replace(/^toonily:/i, '').replace(/^\/+|\/+$/g, '');
+  if (cleaned.startsWith('serie~')) return `https://toonily.com/serie/${cleaned.slice('serie~'.length)}/`;
+  if (cleaned.startsWith('manga~')) return `https://toonily.com/manga/${cleaned.slice('manga~'.length)}/`;
+  if (/^(?:serie|manga|webtoon)\//i.test(cleaned)) return `https://toonily.com/${cleaned}/`;
+  return `https://toonily.com/webtoon/${cleaned}/`;
+}
+
+export function resolveToonilyChapterUrlClient(chapterIdOrUrl = '', mangaId = '', chapterNumber = '1') {
+  const cid = String(chapterIdOrUrl || '').trim();
+  if (/^https?:\/\//i.test(cid)) return cid;
+  if (cid.toLowerCase().startsWith('toonily_ch:')) {
+    const parts = cid.slice('toonily_ch:'.length).split(':');
+    const seriesTok = parts[0] || '';
+    const chSlug = parts.slice(1).join(':') || `chapter-${String(chapterNumber || '1').replace(/[^0-9.]/g, '') || '1'}`;
+    const seriesBase = resolveToonilySeriesUrlClient(seriesTok).replace(/\/+$/, '');
+    return `${seriesBase}/${chSlug.replace(/^\/+|\/+$/g, '')}/`;
+  }
+  const num = String(chapterNumber || '1').replace(/[^0-9.]/g, '') || '1';
+  const seriesBase = resolveToonilySeriesUrlClient(mangaId).replace(/\/+$/, '');
+  return `${seriesBase}/chapter-${num}/`;
+}
+
+export async function fetchToonilyDetailsClient(mangaId) {
+  const seriesUrl = resolveToonilySeriesUrlClient(mangaId);
+  const tokenMatch = seriesUrl.match(/\/(webtoon|serie|manga)\/([^/?#]+)/i);
+  const section = tokenMatch?.[1]?.toLowerCase() || 'webtoon';
+  const slug = tokenMatch?.[2] || String(mangaId).replace(/^toonily:(?:serie~|manga~)?/i, '').replace(/\/+$/, '');
+  const token = section === 'webtoon' ? slug : `${section}~${slug}`;
+  const fallbackTitle = cleanTitle(slug.replace(/[-_]+/g, ' ')) || 'Toonily Series';
+
+  try {
+    const page = await fetchClientPage(seriesUrl, {
+      referer: 'https://toonily.com/',
+      headers: { Cookie: 'toonily-mature=1' },
+      timeoutMs: 7000,
+    });
+    if (!page.ok || !page.html) {
+      return {
+        id: mangaId || `toonily:${token}`,
+        rawId: slug,
+        title: fallbackTitle,
+        englishTitle: fallbackTitle,
+        coverUrl: getFallbackCover(fallbackTitle),
+        description: page.error || 'Could not load series details from Toonily.',
+        sourceName: 'Toonily',
+        homeUrl: 'https://toonily.com',
+        mangaUrl: seriesUrl,
+        author: 'Toonily Studio',
+        status: 'Ongoing',
+        tags: ['18+ Adult', 'Webtoon'],
+        contentWarning: 'CONTENT_WARNING_NSFW',
+        isNsfw: true,
+        chapters: [],
+        totalChapters: 0,
+        cloudflareBlocked: Boolean(page.cloudflareBlocked),
+        error: page.error || 'Toonily requested verification or is temporarily unreachable.',
+      };
+    }
+
+    const html = page.html;
+    const h1Match = html.match(/<div[^>]+class=["'][^"']*post-title[^"']*["'][^>]*>[\s\S]*?<h1[^>]*>([\s\S]*?)<\/h1>/i)
+      || html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    const title = cleanTitle(decodeHtml((h1Match ? h1Match[1].replace(/<[^>]+>/g, ' ') : fallbackTitle).trim()).replace(/\s*[|\-–]\s*Toonily.*$/i, ''));
+
+    const coverMatch = html.match(/<div[^>]+class=["'][^"']*summary_image[^"']*["'][^>]*>[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|data-original|src)=["']([^"']+)["']/i)
+      || html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+    let coverUrl = coverMatch ? resolveExtUrl(coverMatch[1], 'https://toonily.com/') : '';
+    if (!coverUrl || /logo|favicon|spinner|1x1/i.test(coverUrl)) coverUrl = getFallbackCover(title);
+
+    const descMatch = html.match(/<div[^>]+class=["'][^"']*(?:summary__content|description-summary|manga-excerpt)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const description = descMatch ? decodeHtml(descMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : `Read ${title} on Toonily.`;
+
+    const authorMatch = html.match(/<div[^>]+class=["'][^"']*author-content[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const author = authorMatch ? decodeHtml(authorMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) || 'Toonily Studio' : 'Toonily Studio';
+
+    const status = /completed/i.test(html.match(/<div[^>]+class=["'][^"']*post-status[^"']*["'][^>]*>([\s\S]{0,400}?)<\/div>/i)?.[1] || '') ? 'Completed' : 'Ongoing';
+
+    const extractToonilyChs = (scanHtml) => {
+      const found = [];
+      const seen = new Set();
+      const escSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`<a\\b[^>]*href=["']([^"']*\\/${section}\\/${escSlug}\\/([^"'#?]+)\\/?)["'][^>]*>([\\s\\S]{0,400}?)<\\/a>`, 'gi');
+      for (const m of scanHtml.matchAll(regex)) {
+        const chSlug = m[2];
+        if (!chSlug || seen.has(chSlug)) continue;
+        seen.add(chSlug);
+        const rawText = decodeHtml(m[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+        const numMatch = rawText.match(/(?:chapter|ch\.?|ep\.?|episode)\s*([0-9]+(?:\.[0-9]+)?)/i)
+          || chSlug.match(/([0-9]+(?:\.[0-9]+)?)/);
+        const chNum = numMatch ? numMatch[1] : String(found.length + 1);
+        found.push({
+          id: `toonily_ch:${token}:${chSlug}`,
+          chapter: chNum,
+          title: rawText && !/^chapter\s+\d+(?:\.\d+)?$/i.test(rawText) ? rawText : `Chapter ${chNum}`,
+        });
+      }
+      return deduplicateChapters(found);
+    };
+
+    let chapters = extractToonilyChs(html);
+    if (chapters.length === 0) {
+      try {
+        const ajaxRes = await fetchClientPage(`${seriesUrl.replace(/\/+$/, '')}/ajax/chapters/`, {
+          method: 'POST',
+          referer: seriesUrl,
+          headers: { 'X-Requested-With': 'XMLHttpRequest', Cookie: 'toonily-mature=1' },
+          timeoutMs: 5000,
+        });
+        if (ajaxRes.ok && ajaxRes.html) {
+          chapters = extractToonilyChs(ajaxRes.html);
+        }
+      } catch {}
+    }
+
+    return {
+      id: mangaId || `toonily:${token}`,
+      rawId: slug,
+      title,
+      englishTitle: title,
+      coverUrl,
+      rawCoverUrl: coverUrl,
+      description,
+      sourceName: 'Toonily',
+      homeUrl: 'https://toonily.com',
+      mangaUrl: seriesUrl,
+      author,
+      status,
+      score: '9.5',
+      year: new Date().getFullYear(),
+      tags: ['18+ Adult', 'Webtoon'],
+      contentWarning: 'CONTENT_WARNING_NSFW',
+      isNsfw: true,
+      chapters,
+      totalChapters: chapters.length,
+      latestChapter: chapters[0]?.chapter || null,
+    };
+  } catch (err) {
+    console.warn('fetchToonilyDetailsClient error:', err);
+    return null;
+  }
+}
+
 /**
  * Client-side Manga18fx Details and Chapter List Fetcher
  */
@@ -2751,7 +2981,7 @@ export async function fetchMangaDexDetailsClient(mangaId) {
  * Fetch Smart Manga Recommendations / Suggestions
  */
 export async function fetchMangaRecommendations(mangaId = '', genres = [], limit = 8, options = {}) {
-  const isNsfwSeries = Boolean(options?.isNsfw) || /^(ext:|m18:|manga18:|manga18fx:)/i.test(String(mangaId || ''));
+  const isNsfwSeries = Boolean(options?.isNsfw) || /^(ext:|m18:|manga18:|manga18fx:|toonily:)/i.test(String(mangaId || ''));
   if (isNsfwSeries) {
     // Never show SFW home catalog items (e.g. Lookism / One Piece) under an 18+ source series
     return [];
@@ -2870,6 +3100,9 @@ export function getChapterSourceUrl(mangaId, chapterId, chapterNumber, mangaTitl
   if (cid.startsWith('ext_ch:') || mid.startsWith('ext:')) {
     const { targetUrl } = parseExtId(cid.startsWith('ext_ch:') ? chapterId : mangaId);
     if (targetUrl) return targetUrl;
+  }
+  if (cid.startsWith('toonily_ch:') || mid.startsWith('toonily:')) {
+    return resolveToonilyChapterUrlClient(cid.startsWith('toonily_ch:') ? chapterId : '', mangaId, num);
   }
   if (cid.startsWith('m18_ch:')) {
     const parts = cid.replace('m18_ch:', '').split(':');
@@ -3104,6 +3337,63 @@ export async function fetchClientHtml(targetUrl, timeoutMs = 5000) {
   return page.ok ? page.html : null;
 }
 
+async function fetchToonilyChapterPagesClient(chapterId, mangaId, chapterNumber, baseUrl = '') {
+  const targetUrl = resolveToonilyChapterUrlClient(chapterId, mangaId, chapterNumber);
+  if (!targetUrl) return null;
+  try {
+    const page = await fetchClientPage(targetUrl, {
+      referer: 'https://toonily.com/',
+      headers: { Cookie: 'toonily-mature=1' },
+      timeoutMs: 7500,
+    });
+    if (!page.ok || !page.html) {
+      return {
+        chapterId,
+        totalPages: 0,
+        pages: [],
+        sourceUrl: targetUrl,
+        cloudflareBlocked: Boolean(page.cloudflareBlocked),
+        warning: page.error || 'Could not load chapter pages from Toonily.',
+      };
+    }
+
+    const html = page.html;
+    const containerMatch = html.match(/<div[^>]+class=["'][^"']*(?:reading-content|page-break|chapter-content)[^"']*["'][^>]*>([\s\S]{0,160000})/i);
+    const scanHtml = containerMatch ? containerMatch[1] : html;
+    const rawImages = [];
+    const seen = new Set();
+
+    for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
+      const tag = m[0];
+      const attrMatch = tag.match(/\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=["']([^"']+)["']/i);
+      const srcsetMatch = !attrMatch ? tag.match(/\b(?:data-srcset|srcset)=["']([^"']+)["']/i) : null;
+      const rawSrc = attrMatch?.[1] || srcsetMatch?.[1]?.split(',')[0]?.trim().split(/\s+/)[0] || '';
+      const resolved = resolveExtUrl(rawSrc, targetUrl);
+      if (!resolved || resolved.startsWith('data:')) continue;
+      const lower = resolved.toLowerCase();
+      if (/logo|favicon|avatar|banner|spinner|loading|1x1|\/themes\/|gravatar\.com/i.test(lower)) continue;
+      if (containerMatch || /tnlycdn|\.(?:jpg|jpeg|png|webp|avif)/i.test(resolved)) {
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          rawImages.push(resolved);
+        }
+      }
+    }
+
+    if (rawImages.length > 0) {
+      const pages = rawImages.map((imgUrl, idx) => ({
+        pageNumber: idx + 1,
+        url: baseUrl ? `${baseUrl}/api/image-proxy?url=${encodeURIComponent(imgUrl)}` : imgUrl,
+        originalUrl: imgUrl,
+      }));
+      return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
+    }
+  } catch (err) {
+    console.warn('fetchToonilyChapterPagesClient error:', err);
+  }
+  return { chapterId, totalPages: 0, pages: [], sourceUrl: targetUrl, warning: 'No reader images extracted from Toonily.' };
+}
+
 async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
   const { homeUrl, targetUrl } = parseExtId(chapterId);
   if (!targetUrl) return null;
@@ -3244,6 +3534,73 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
   }
 
   const baseUrl = getApiBaseUrl();
+
+  // 0b-toonily. Dedicated Toonily Chapter Resolution (strict source isolation)
+  if (String(chapterId || '').toLowerCase().startsWith('toonily_ch:') || String(mangaId || '').toLowerCase().startsWith('toonily:')) {
+    const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.getChapterPages);
+
+    if (hasNativeBridge) {
+      try {
+        const bridgeJson = window.AndroidBridge.getChapterPages(mangaId || '', chapterId || '', String(chapterNumber || ''), mangaTitle || '');
+        if (bridgeJson) {
+          const parsed = typeof bridgeJson === 'string' ? JSON.parse(bridgeJson) : bridgeJson;
+          if (parsed && Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+            return parsed;
+          }
+        }
+      } catch {}
+    }
+
+    const tryServerRead = async () => {
+      const qRead = `chapterId=${encodeURIComponent(chapterId || '')}&mangaId=${encodeURIComponent(mangaId || '')}&ch=${encodeURIComponent(chapterNumber || '')}`;
+      const endpoints = baseUrl
+        ? [`${baseUrl}/api/toonily?action=read&${qRead}`, `${baseUrl}/api/manga/read?${qRead}`]
+        : [
+            `/api/toonily?action=read&${qRead}`,
+            `/.netlify/functions/toonily?action=read&${qRead}`,
+            `/api/manga/read?${qRead}`,
+          ];
+      for (const ep of endpoints) {
+        try {
+          const res = await fetch(ep, { signal: AbortSignal.timeout(8000) });
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (data && Array.isArray(data.pages) && data.pages.length > 0) {
+            if (baseUrl) {
+              data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url }));
+            }
+            return data;
+          }
+          if (data?.cloudflareBlocked) return data;
+        } catch {}
+      }
+      return null;
+    };
+
+    if (!hasNativeBridge) {
+      const srv = await tryServerRead();
+      if (srv && Array.isArray(srv.pages) && srv.pages.length > 0) return srv;
+    }
+
+    const clientPages = await fetchToonilyChapterPagesClient(chapterId, mangaId, chapterNumber, baseUrl);
+    if (clientPages && Array.isArray(clientPages.pages) && clientPages.pages.length > 0) {
+      return clientPages;
+    }
+
+    if (hasNativeBridge) {
+      const srv = await tryServerRead();
+      if (srv && Array.isArray(srv.pages) && srv.pages.length > 0) return srv;
+    }
+
+    return {
+      chapterId,
+      totalPages: 0,
+      pages: [],
+      sourceUrl: clientPages?.sourceUrl || getChapterSourceUrl(mangaId, chapterId, chapterNumber, mangaTitle),
+      cloudflareBlocked: Boolean(clientPages?.cloudflareBlocked),
+      warning: clientPages?.warning || 'Could not load chapter pages from Toonily.',
+    };
+  }
 
   // 0b. Generic Extension Chapter HTML / API Resolution
   if (String(chapterId || '').startsWith('ext_ch:') || String(chapterId || '').startsWith('ext:')) {
@@ -4173,7 +4530,8 @@ function formatMangaItem(item) {
   const itemIsNsfw = Boolean(
     item.isNsfw ||
     item.contentWarning === 'CONTENT_WARNING_NSFW' ||
-    String(item.id || '').startsWith('m18:')
+    String(item.id || '').startsWith('m18:') ||
+    String(item.id || '').startsWith('toonily:')
   );
   const reliableCover = getReliableCoverUrl(safeTitle, item.coverUrl, { isNsfw: itemIsNsfw });
   const baseUrl = getApiBaseUrl();
@@ -4211,6 +4569,7 @@ function formatMangaItem(item) {
       item.id?.startsWith('vortex:') ? 'Vortex Scans' :
       (item.id?.startsWith('wc:') || /^[0-9a-hjkmnp-tv-z]{26}$/i.test(item.id || '')) ? 'WeebCentral' :
       item.id?.startsWith('md:') ? 'MangaDex' :
+      item.id?.startsWith('toonily:') ? 'Toonily' :
       item.id?.startsWith('m18:') ? 'Manga18fx' :
       item.id?.startsWith('anilist:') ? 'AniList' :
       item.id?.startsWith('ext:') ? 'Extension Source' :
@@ -4219,6 +4578,7 @@ function formatMangaItem(item) {
     ),
     provider: item.provider || (
       item.id?.startsWith('asura:') ? 'asura' :
+      item.id?.startsWith('toonily:') ? 'toonily' :
       item.id?.startsWith('m18:') ? 'manga18fx' :
       item.id?.startsWith('ext:') ? 'extension' :
       item.id?.startsWith('webtoon:') ? 'webtoon' :

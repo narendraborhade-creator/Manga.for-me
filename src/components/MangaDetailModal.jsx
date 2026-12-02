@@ -716,6 +716,7 @@ export default function MangaDetailModal({
                       {(() => {
                         const src = manga.sourceName || (
                           manga.id?.startsWith('kat:') ? 'MangaKatana' :
+                          manga.id?.startsWith('toonily:') ? 'Toonily' :
                           manga.id?.startsWith('m18:') ? 'Manga18fx' :
                           manga.id?.startsWith('nh:') || manga.id?.startsWith('nhentai:') ? 'NHentai' :
                           manga.id?.startsWith('ext:') ? 'Extension Source' :
@@ -733,6 +734,7 @@ export default function MangaDetailModal({
                           src === 'Thunder Scans' || src === 'Thunder' ? 'text-yellow-400 bg-yellow-500/10 border-yellow-500/30' :
                           src === 'Asura Scans' || src === 'Asura' ? 'text-violet-400 bg-violet-500/10 border-violet-500/30' :
                           src === 'Vortex Scans' || src === 'Vortex' ? 'text-indigo-400 bg-indigo-500/10 border-indigo-500/30' :
+                          src === 'Toonily' ? 'text-pink-400 bg-pink-500/10 border-pink-500/30' :
                           src === 'MangaDex' ? 'text-amber-400 bg-amber-500/10 border-amber-500/30' :
                           src === 'MangaKakalot' ? 'text-sky-400 bg-sky-500/10 border-sky-500/30' :
                           src === 'Webtoon' ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30' :
