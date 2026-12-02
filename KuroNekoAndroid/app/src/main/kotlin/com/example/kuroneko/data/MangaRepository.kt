@@ -1743,12 +1743,18 @@ class MangaRepository(context: Context) {
                 url.contains("2xstorage", ignoreCase = true) ||
                 url.contains("chapmanganato.com", ignoreCase = true) ||
                 url.contains("mangakakalot.com", ignoreCase = true) -> "https://www.kakamanga.com/"
+            url.contains("nhentai.to", ignoreCase = true) ||
+                url.contains("supercdn.site", ignoreCase = true) -> "https://nhentai.to/"
+            url.contains("nhentai.xxx", ignoreCase = true) ||
+                url.contains("nhentaimg.com", ignoreCase = true) -> "https://nhentai.xxx/"
             url.contains("nhentai", ignoreCase = true) -> "https://nhentai.net/"
             url.contains("toonily", ignoreCase = true) ||
                 url.contains("tnlycdn", ignoreCase = true) -> "https://toonily.com/"
             url.contains("hiperdex", ignoreCase = true) -> "https://hiperdex.com/"
+            url.contains("pornwa.club", ignoreCase = true) ||
+                url.contains("manhwa18.net", ignoreCase = true) -> "https://manhwa18.net/"
+            url.contains("pornwa.us", ignoreCase = true) -> "https://manhwa18.com/"
             url.contains("manhwa18.cc", ignoreCase = true) -> "https://manhwa18.cc/"
-            url.contains("manhwa18.net", ignoreCase = true) -> "https://manhwa18.net/"
             url.contains("manhwa18", ignoreCase = true) -> "https://manhwa18.com/"
             url.contains("doujindesu", ignoreCase = true) -> "https://doujindesu.tv/"
             url.contains("manytoon", ignoreCase = true) -> "https://manytoon.com/"
@@ -1875,17 +1881,23 @@ class MangaRepository(context: Context) {
     }
 
     private fun isCloudflareBlocked(status: Int, body: String): Boolean {
-        val lower = body.lowercase()
-        val hasChallengeMarker =
-            lower.contains("/cdn-cgi/challenge-platform") ||
-            lower.contains("cf_chl_opt") ||
-            lower.contains("cf-browser-verification") ||
-            lower.contains("enable javascript and cookies to continue") ||
-            lower.contains("checking your browser before accessing") ||
-            lower.contains("verify you are human") ||
-            lower.contains("attention required! | cloudflare") ||
-            Pattern.compile("<title>\\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser)", Pattern.CASE_INSENSITIVE).matcher(body).find()
-        if (hasChallengeMarker) return true
+        val head = body.take(6000).lowercase()
+        val hasChallengeTitle = Pattern.compile(
+            "<title>\\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser|cloudflare)",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(head).find()
+        if (hasChallengeTitle) return true
+
+        val hasInterstitialMarker =
+            head.contains("cf-browser-verification") ||
+            head.contains("window._cf_chl_opt") ||
+            head.contains("enable javascript and cookies to continue") ||
+            head.contains("checking your browser before accessing") ||
+            head.contains("verify you are human") ||
+            head.contains("attention required! | cloudflare")
+        if (hasInterstitialMarker && (status == 403 || status == 503 || status == 429 || body.length < 24000)) {
+            return true
+        }
         return (status == 403 || status == 503 || status == 429) && body.length < 24000
     }
 
