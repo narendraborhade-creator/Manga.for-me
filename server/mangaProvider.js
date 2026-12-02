@@ -62,7 +62,13 @@ import {
   getMangaKatanaDetails,
   getMangaKatanaChapterPages
 } from './mangakatanaProvider.js';
-import { decodeHtml, cleanTitle, getFallbackCover, deduplicateChapters, detectChapterGaps, mergeAndDeduplicateChapters, isMachineId } from './htmlUtils.js';
+import { decodeHtml, cleanTitle, getFallbackCover, deduplicateChapters, detectChapterGaps, mergeAndDeduplicateChapters, isMachineId, isBlockedHtml as isBlockedHtmlServer } from './htmlUtils.js';
+import {
+  getToonilyListingsDetailed,
+  getToonilyDetails,
+  getToonilyChapterPages,
+  isAllowedToonilyUrl
+} from './toonilyProvider.js';
 
 // Server-side provider for complete manga chapters and pages
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -1473,17 +1479,7 @@ function resolveExtUrlServer(rawUrl, baseUrl) {
   }
 }
 
-function isBlockedHtmlServer(html = '') {
-  if (!html || typeof html !== 'string') return false;
-  const sample = html.slice(0, 4500).toLowerCase();
-  return sample.includes('just a moment...') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('_cf_chl_opt') ||
-    sample.includes('attention required! | cloudflare') ||
-    sample.includes('checking your browser before accessing') ||
-    sample.includes('enable javascript and cookies to continue') ||
-    sample.includes('ddos-guard');
-}
+// Shared isBlockedHtml imported from htmlUtils.js as isBlockedHtmlServer
 
 async function getManga18fxDetailsServer(mangaId) {
   const slug = String(mangaId || '').replace(/^m18:|^manga18:|^manga18fx:/i, '').replace(/\/+$/, '').trim();
@@ -1631,6 +1627,10 @@ async function getManga18fxChapterPagesServer(rawChapterId, rawMangaId = '', chN
 async function getGenericExtDetailsServer(mangaId) {
   const { homeUrl, targetUrl } = parseExtIdServer(mangaId);
   if (!targetUrl || !isValidProxyTarget(targetUrl)) return null;
+  if (isAllowedToonilyUrl(targetUrl)) {
+    const tDet = await getToonilyDetails(targetUrl, false);
+    if (tDet) return { ...tDet, id: mangaId };
+  }
   const isNsfw = /nhentai|manga18|manhwa18|doujin|hentai|toonily|hiperdex|manytoon|hentairead|asmhentai|hentaifox|imhentai|allporncomic|e-hentai|nsfw|adult/i.test(`${homeUrl} ${targetUrl}`);
   let sourceName = 'Extension Source';
   try { sourceName = new URL(homeUrl || targetUrl).hostname.replace(/^www\./, ''); } catch {}
@@ -1818,6 +1818,9 @@ async function getGenericExtDetailsServer(mangaId) {
 async function getGenericExtChapterPagesServer(chapterId) {
   const { homeUrl, targetUrl } = parseExtIdServer(chapterId);
   if (!targetUrl || !isValidProxyTarget(targetUrl)) return null;
+  if (isAllowedToonilyUrl(targetUrl)) {
+    return await getToonilyChapterPages(targetUrl, '', '1');
+  }
 
   const nhMatch = targetUrl.match(/nhentai\.net\/g\/(\d+)/i);
   if (nhMatch) {
@@ -1890,6 +1893,21 @@ async function getGenericExtChapterPagesServer(chapterId) {
  */
 export async function getMangaDetails(mangaId, bypassCache = false) {
   if (!mangaId) return null;
+
+  if (String(mangaId).startsWith('toonily:')) {
+    const tDet = await getToonilyDetails(mangaId, bypassCache);
+    return tDet || {
+      id: mangaId,
+      title: cleanTitle(String(mangaId).replace(/^toonily:/i, '').replace(/[-_~]+/g, ' ')),
+      sourceName: 'Toonily',
+      homeUrl: 'https://toonily.com',
+      contentWarning: 'CONTENT_WARNING_NSFW',
+      isNsfw: true,
+      chapters: [],
+      totalChapters: 0,
+      error: 'Could not reach Toonily. Open Toonily in WebView to unlock.',
+    };
+  }
 
   if (String(mangaId).startsWith('ext:')) {
     const extDet = await getGenericExtDetailsServer(mangaId);
@@ -2385,6 +2403,10 @@ export async function getChapterPages(rawChapterId, rawMangaId = '', rawChapterN
       const allNums = [...chapterId.matchAll(/([0-9.]+)/g)];
       chNum = allNums.length > 0 ? allNums[allNums.length - 1][1] : '1';
     }
+  }
+
+  if (chapterId.startsWith('toonily_ch:') || chapterId.startsWith('toonily:') || mId.startsWith('toonily:')) {
+    return await getToonilyChapterPages(chapterId, rawMangaId, chNum);
   }
 
   // Direct Generic Extension & Manga18fx Handlers (never fall through to SFW redirect)
@@ -3029,7 +3051,7 @@ export async function proxyImage(imageUrl, res) {
         primaryReferer = 'https://manga18fx.com/';
       } else if (host.includes('nhentai')) {
         primaryReferer = 'https://nhentai.net/';
-      } else if (host.includes('toonily')) {
+      } else if (host.includes('toonily') || host.includes('tnlycdn')) {
         primaryReferer = 'https://toonily.com/';
       } else if (host.includes('hiperdex')) {
         primaryReferer = 'https://hiperdex.com/';
@@ -3077,6 +3099,7 @@ export async function proxyImage(imageUrl, res) {
         const fetchHeaders = {
           'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
           ...(ref ? { 'Referer': ref } : {}),
+          ...(primaryReferer.includes('toonily.com') ? { 'Cookie': 'toonily-mature=1' } : {}),
         };
         // MangaDex Cloudflare strictly blocks desktop Chrome User-Agent strings with 403 Forbidden
         if (!isMangaDex) {
@@ -3691,7 +3714,11 @@ async function fetchNsfwSourceListingsDetailedServer(sourceId, type = 'popular',
     }
   }
 
-  // Generic NSFW Source (HiperDEX, Toonily, Manhwa18, DoujinDesu, HentaiFox, IMHentai, E-Hentai, Keiyoushi 18+, etc.)
+  if (s === 'toonily' || s.includes('toonily') || resolvedHome.includes('toonily.com')) {
+    return await getToonilyListingsDetailed(type, q, 1);
+  }
+
+  // Generic NSFW Source (HiperDEX, Toonily mirrors, Manhwa18, DoujinDesu, HentaiFox, IMHentai, E-Hentai, Keiyoushi 18+, etc.)
   if (resolvedHome) {
     const res = await fetchGenericSiteListingsServer(resolvedHome, sourceLabel, type, q, true);
     return {

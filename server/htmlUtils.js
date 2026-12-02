@@ -297,3 +297,26 @@ export function mergeAndDeduplicateChapters(primaryChapters = [], secondaryChapt
 
   return deduplicateChapters(Array.from(map.values()));
 }
+
+/**
+ * Detect Cloudflare / anti-bot HTML challenge interstitials cleanly without false-positives.
+ */
+export function isBlockedHtml(html = '', status = 200) {
+  const code = Number(status) || 0;
+  if (!html || typeof html !== 'string') {
+    return code === 403 || code === 503 || code === 429;
+  }
+  const sample = html.slice(0, 6000).toLowerCase();
+  const hasMarker =
+    sample.includes('just a moment...') ||
+    sample.includes('/cdn-cgi/challenge-platform') ||
+    sample.includes('cf-browser-verification') ||
+    sample.includes('_cf_chl_opt') ||
+    sample.includes('attention required! | cloudflare') ||
+    sample.includes('checking your browser before accessing') ||
+    sample.includes('enable javascript and cookies to continue') ||
+    sample.includes('verify you are human') ||
+    sample.includes('ddos-guard');
+  if (hasMarker) return true;
+  return (code === 403 || code === 503 || code === 429) && html.length < 24000;
+}
