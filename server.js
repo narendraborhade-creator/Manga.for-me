@@ -11,7 +11,8 @@ import {
   isValidProxyTarget,
   getMangaRecommendations,
   getMangaNews,
-  getSourceListings
+  getSourceListings,
+  getSourceListingsDetailed
 } from './server/mangaProvider.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -146,9 +147,12 @@ const server = http.createServer(async (req, res) => {
       const type = urlObj.searchParams.get('type') || 'popular';
       const q = urlObj.searchParams.get('q') || '';
       const homeUrl = urlObj.searchParams.get('homeUrl') || '';
-      const list = await getSourceListings(sourceId, type, q, homeUrl);
+      const detailed = urlObj.searchParams.get('detailed') === '1';
+      const payload = detailed
+        ? await getSourceListingsDetailed(sourceId, type, q, homeUrl)
+        : await getSourceListings(sourceId, type, q, homeUrl);
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(list));
+      res.end(JSON.stringify(payload));
       return;
     }
 

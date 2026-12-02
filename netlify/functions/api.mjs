@@ -6,7 +6,8 @@ import {
   isValidProxyTarget,
   getMangaRecommendations,
   getMangaNews,
-  getSourceListings
+  getSourceListings,
+  getSourceListingsDetailed
 } from '../../server/mangaProvider.js';
 
 const CORS_HEADERS = {
@@ -178,8 +179,11 @@ export default async (req) => {
       const type = urlObj.searchParams.get('type') || 'popular';
       const q = urlObj.searchParams.get('q') || '';
       const homeUrl = urlObj.searchParams.get('homeUrl') || '';
-      const list = await getSourceListings(sourceId, type, q, homeUrl);
-      return jsonResponse(list || []);
+      const detailed = urlObj.searchParams.get('detailed') === '1';
+      const payload = detailed
+        ? await getSourceListingsDetailed(sourceId, type, q, homeUrl)
+        : await getSourceListings(sourceId, type, q, homeUrl);
+      return jsonResponse(payload || (detailed ? { items: [], sourceId, cloudflareBlocked: false } : []));
     }
 
     // 10. Anime Skip
