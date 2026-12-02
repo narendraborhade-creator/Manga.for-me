@@ -306,17 +306,21 @@ export function isBlockedHtml(html = '', status = 200) {
   if (!html || typeof html !== 'string') {
     return code === 403 || code === 503 || code === 429;
   }
-  const sample = html.slice(0, 6000).toLowerCase();
-  const hasMarker =
-    sample.includes('just a moment...') ||
-    sample.includes('/cdn-cgi/challenge-platform') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('_cf_chl_opt') ||
-    sample.includes('attention required! | cloudflare') ||
-    sample.includes('checking your browser before accessing') ||
-    sample.includes('enable javascript and cookies to continue') ||
-    sample.includes('verify you are human') ||
-    sample.includes('ddos-guard');
-  if (hasMarker) return true;
+  const head = html.slice(0, 6000).toLowerCase();
+  const hasChallengeTitle = /<title>\s*(?:just a moment|attention required|ddos-guard|access denied|checking your browser|cloudflare)/i.test(head);
+  if (hasChallengeTitle) return true;
+
+  const hasInterstitialMarker =
+    head.includes('cf-browser-verification') ||
+    head.includes('window._cf_chl_opt') ||
+    head.includes('checking your browser before accessing') ||
+    head.includes('enable javascript and cookies to continue') ||
+    head.includes('verify you are human') ||
+    head.includes('attention required! | cloudflare') ||
+    head.includes('ddos-guard');
+
+  if (hasInterstitialMarker && (code === 403 || code === 503 || code === 429 || html.length < 24000)) {
+    return true;
+  }
   return (code === 403 || code === 503 || code === 429) && html.length < 24000;
 }

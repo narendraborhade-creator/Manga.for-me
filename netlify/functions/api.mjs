@@ -127,6 +127,22 @@ export default async (req) => {
           primaryReferer = 'https://toonily.com/';
         } else if (host.includes('manga18fx')) {
           primaryReferer = 'https://manga18fx.com/';
+        } else if (host.includes('pornwa.club') || host.includes('manhwa18.net')) {
+          primaryReferer = 'https://manhwa18.net/';
+        } else if (host.includes('pornwa.us')) {
+          primaryReferer = 'https://manhwa18.com/';
+        } else if (host.includes('manhwa18')) {
+          primaryReferer = host.includes('manhwa18.cc') ? 'https://manhwa18.cc/' : 'https://manhwa18.com/';
+        } else if (host.includes('hentaifox')) {
+          primaryReferer = 'https://hentaifox.com/';
+        } else if (host.includes('asmhentai')) {
+          primaryReferer = 'https://asmhentai.com/';
+        } else if (host.includes('e-hentai') || host.includes('ehgt.org') || host.includes('hath.network')) {
+          primaryReferer = 'https://e-hentai.org/';
+        } else if (host.includes('nhentai.to') || host.includes('supercdn.site')) {
+          primaryReferer = 'https://nhentai.to/';
+        } else if (host.includes('nhentai.xxx') || host.includes('nhentaimg.com')) {
+          primaryReferer = 'https://nhentai.xxx/';
         } else if (host.includes('nhentai')) {
           primaryReferer = 'https://nhentai.net/';
         } else {

@@ -69,6 +69,15 @@ import {
   getToonilyChapterPages,
   isAllowedToonilyUrl
 } from './toonilyProvider.js';
+import {
+  getNsfwSourceUrls,
+  parseNsfwListingHtml,
+  parseNsfwGalleryOrInertiaDetails,
+  parseNsfwSpecialChapterImages,
+  extractEHentaiPageLinks,
+  extractEHentaiReaderImg,
+  extractBestImgUrlFromTag
+} from './nsfwParsers.js';
 
 // Server-side provider for complete manga chapters and pages
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -1692,7 +1701,7 @@ async function getGenericExtDetailsServer(mangaId) {
       };
     }
     let html = await res.text();
-    if (isBlockedHtmlServer(html)) {
+    if (isBlockedHtmlServer(html, res.status)) {
       return {
         id: mangaId,
         title: slugFallbackTitle,
@@ -1708,11 +1717,19 @@ async function getGenericExtDetailsServer(mangaId) {
         error: `${sourceName} requested Cloudflare verification. Open in WebView to unlock.`,
       };
     }
+
+    const wrapServerProxy = (u) => `/api/image-proxy?url=${encodeURIComponent(u)}`;
+    const specialDetails = parseNsfwGalleryOrInertiaDetails(html, targetUrl, mangaId, wrapServerProxy);
+    if (specialDetails && Array.isArray(specialDetails.chapters) && specialDetails.chapters.length > 0) {
+      return specialDetails;
+    }
+
     const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
     const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
     const title = cleanTitle(decodeHtml((h1Match ? h1Match[1].replace(/<[^>]+>/g, ' ') : ogTitle?.[1] || targetUrl.split('/').pop() || 'Manga').trim()));
     const coverMatch = html.match(/<div class="summary_image"[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i)
       || html.match(/<div class="thumb"[\s\S]*?<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i)
+      || html.match(/\bdata-bg=["']([^"']+)["']/i)
       || html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
     const rawCover = coverMatch ? resolveExtUrlServer(coverMatch[1], targetUrl) : '';
     const descMatch = html.match(/<div class="summary__content"[^>]*>([\s\S]*?)<\/div>/i)
@@ -1784,7 +1801,7 @@ async function getGenericExtDetailsServer(mangaId) {
         } catch {}
       }
     }
-    if (rawChapters.length === 0 && /(?:nhentai\.net\/g\/\d+|hentaifox\.com\/gallery\/\d+|imhentai\.xxx\/gallery\/\d+|asmhentai\.com\/g\/\d+)/i.test(targetUrl)) {
+    if (rawChapters.length === 0 && /(?:nhentai\.(?:net|to|xxx)\/g\/\d+|hentaifox\.com\/gallery\/\d+|imhentai\.xxx\/gallery\/\d+|asmhentai\.com\/g\/\d+|e-hentai\.org\/g\/\d+)/i.test(targetUrl)) {
       rawChapters.push({
         id: `ext_ch:${encodeExtTokenServer(homeUrl || targetUrl)}:${encodeExtTokenServer(targetUrl)}`,
         chapter: '1',
@@ -1841,16 +1858,59 @@ async function getGenericExtChapterPagesServer(chapterId) {
   }
 
   try {
-    const res = await fetchWithTimeout(targetUrl, { headers: { ...HEADERS, Referer: homeUrl || targetUrl } }, 8000);
+    const res = await fetchWithTimeout(targetUrl, { headers: { ...HEADERS, Referer: homeUrl || targetUrl } }, 9000);
     if (!res.ok) return null;
     const html = await res.text();
+    if (isBlockedHtmlServer(html, res.status)) return null;
+
+    // E-Hentai gallery /g/<gid>/<token>/ -> resolve /s/<ptoken>/<gid>-<p> pages concurrently
+    if (/e-hentai\.org\/g\/\d+/i.test(targetUrl)) {
+      const sLinks = extractEHentaiPageLinks(html).slice(0, 36);
+      if (sLinks.length > 0) {
+        const resolvedUrls = new Array(sLinks.length).fill(null);
+        const CONCURRENCY = 6;
+        for (let i = 0; i < sLinks.length; i += CONCURRENCY) {
+          const batch = sLinks.slice(i, i + CONCURRENCY);
+          await Promise.allSettled(batch.map(async (sUrl, offset) => {
+            try {
+              const pRes = await fetchWithTimeout(sUrl, { headers: { ...HEADERS, Referer: targetUrl } }, 7000);
+              if (!pRes.ok) return;
+              const pHtml = await pRes.text();
+              const imgUrl = extractEHentaiReaderImg(pHtml);
+              if (imgUrl && isValidProxyTarget(imgUrl)) resolvedUrls[i + offset] = imgUrl;
+            } catch {}
+          }));
+        }
+        const ehImages = resolvedUrls.filter(Boolean);
+        if (ehImages.length > 0) {
+          const pages = ehImages.map((imgUrl, idx) => ({
+            pageNumber: idx + 1,
+            url: `/api/image-proxy?url=${encodeURIComponent(imgUrl)}`,
+            originalUrl: imgUrl,
+          }));
+          return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
+        }
+      }
+    }
+
+    // Specialized parsers: Manhwa18.net Inertia chapterImages, HentaiFox/nhentai.xxx g_th, AsmHentai pages, nhentai.to supercdn
+    const specialImages = parseNsfwSpecialChapterImages(html, targetUrl);
+    if (specialImages.length > 0) {
+      const pages = specialImages.map((imgUrl, idx) => ({
+        pageNumber: idx + 1,
+        url: `/api/image-proxy?url=${encodeURIComponent(imgUrl)}`,
+        originalUrl: imgUrl,
+      }));
+      return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
+    }
+
     const rawImages = [];
     const seen = new Set();
     const pushImg = (src) => {
       const resolved = resolveExtUrlServer(src, targetUrl);
       if (!resolved) return;
       const lower = resolved.toLowerCase();
-      if (lower.includes('logo') || lower.includes('favicon') || lower.includes('avatar') || lower.includes('banner') || lower.includes('spinner') || lower.includes('loading') || lower.includes('1x1') || lower.includes('/themes/')) return;
+      if (lower.includes('logo') || lower.includes('favicon') || lower.includes('avatar') || lower.includes('banner') || lower.includes('spinner') || lower.includes('loading') || lower.includes('search-loading') || lower.includes('1x1') || lower.includes('/themes/') || /\/images\/manhwa18\.png$/i.test(lower)) return;
       if (!seen.has(resolved)) { seen.add(resolved); rawImages.push(resolved); }
     };
 
@@ -1864,9 +1924,8 @@ async function getGenericExtChapterPagesServer(chapterId) {
       const containerMatch = html.match(/<div[^>]+(?:class|id)=["'][^"']*(?:reading-content|readerarea|container-chapter-reader|chapter-content|chapter_content|read-content|page-break|image-container|gdt)[^"']*["'][^>]*>([\s\S]{0,120000})/i);
       const scanHtml = containerMatch ? containerMatch[1] : html;
       for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
-        const attrMatch = m[0].match(/\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=["']([^"']+)["']/i);
-        if (!attrMatch) continue;
-        const src = attrMatch[1];
+        const src = extractBestImgUrlFromTag(m[0], targetUrl);
+        if (!src) continue;
         if (containerMatch || /\.(?:jpg|jpeg|png|webp|avif)/i.test(src) || /\/(?:chapter|galleries|manga|comic|webtoon|uploads|media|cdn|images)\//i.test(src)) {
           pushImg(src);
         }
@@ -2046,23 +2105,34 @@ export async function getMangaDetails(mangaId, bypassCache = false) {
       if (aniTitle) {
         const aniMetaObj = { title: cleanTitle(aniTitle), englishTitle: cleanTitle(aniTitle), altTitles: aniAlts };
         if (isAdultAni) {
-          const m18Matches = await fetchNsfwSourceListingsServer('manga18fx', 'search', aniTitle).catch(() => []);
-          const m18Exact = m18Matches.find(m => isAuthenticSeriesMatch(aniMetaObj, m));
-          if (m18Exact && m18Exact.id) {
-            if (m18Exact.id.startsWith('md:')) {
-              resolvedDetails = await getMangaDexDetails(m18Exact.id, bypassCache);
-            } else if (m18Exact.id.startsWith('ext:')) {
-              resolvedDetails = await getGenericExtDetailsServer(m18Exact.id);
+          const nsfwProbeSources = ['manga18fx', 'manhwa18', 'manhwa18net', 'manhwa18cc', 'mangadex_nsfw', 'toonily'];
+          const probeResults = await Promise.allSettled(
+            nsfwProbeSources.map(srcId => fetchNsfwSourceListingsDetailedServer(srcId, 'search', aniTitle))
+          );
+          const candidateMatches = [];
+          for (const pr of probeResults) {
+            if (pr.status !== 'fulfilled') continue;
+            const match = (pr.value?.items || []).find(m => isAuthenticSeriesMatch(aniMetaObj, m));
+            if (match && match.id) candidateMatches.push(match);
+          }
+          const primaryMatch = candidateMatches[0] || null;
+          if (primaryMatch) {
+            if (primaryMatch.id.startsWith('md:')) {
+              resolvedDetails = await getMangaDexDetails(primaryMatch.id, bypassCache);
+            } else if (primaryMatch.id.startsWith('toonily:')) {
+              resolvedDetails = await getToonilyDetails(primaryMatch.id, bypassCache);
+            } else if (primaryMatch.id.startsWith('ext:')) {
+              resolvedDetails = await getGenericExtDetailsServer(primaryMatch.id);
             } else {
-              resolvedDetails = await getManga18fxDetailsServer(m18Exact.id);
+              resolvedDetails = await getManga18fxDetailsServer(primaryMatch.id);
             }
           }
-          if (!resolvedDetails) {
-            const mdNsfwMatches = await fetchMangaDexNsfwServer('search', aniTitle).catch(() => []);
-            const mdExact = mdNsfwMatches.find(m => isAuthenticSeriesMatch(aniMetaObj, m));
-            if (mdExact && mdExact.id) {
-              resolvedDetails = await getMangaDexDetails(mdExact.id, bypassCache);
-            }
+          if (resolvedDetails && candidateMatches.length > 1) {
+            resolvedDetails.availableSources = candidateMatches.map(c => ({
+              id: c.id,
+              sourceName: c.sourceName,
+              totalChapters: c.totalChapters || null,
+            }));
           }
         }
         if (!resolvedDetails && !isAdultAni) {
@@ -3049,12 +3119,20 @@ export async function proxyImage(imageUrl, res) {
         primaryReferer = 'https://kingofshojo.com/';
       } else if (host.includes('manga18fx')) {
         primaryReferer = 'https://manga18fx.com/';
+      } else if (host.includes('nhentai.to') || host.includes('supercdn.site')) {
+        primaryReferer = 'https://nhentai.to/';
+      } else if (host.includes('nhentai.xxx') || host.includes('nhentaimg.com')) {
+        primaryReferer = 'https://nhentai.xxx/';
       } else if (host.includes('nhentai')) {
         primaryReferer = 'https://nhentai.net/';
       } else if (host.includes('toonily') || host.includes('tnlycdn')) {
         primaryReferer = 'https://toonily.com/';
       } else if (host.includes('hiperdex')) {
         primaryReferer = 'https://hiperdex.com/';
+      } else if (host.includes('pornwa.club') || host.includes('manhwa18.net')) {
+        primaryReferer = 'https://manhwa18.net/';
+      } else if (host.includes('pornwa.us')) {
+        primaryReferer = 'https://manhwa18.com/';
       } else if (host.includes('manhwa18')) {
         primaryReferer = host.includes('manhwa18.cc') ? 'https://manhwa18.cc/' : 'https://manhwa18.com/';
       } else if (host.includes('manytoon')) {
@@ -3283,7 +3361,7 @@ async function fetchMangaDexNsfwServer(type = 'popular', query = '', sourceLabel
     ? 'order[relevance]=desc'
     : (type === 'latest' ? 'order[latestUploadedChapter]=desc' : 'order[followedCount]=desc');
   const titleParam = q ? `title=${encodeURIComponent(q)}&` : '';
-  const url = `https://api.mangadex.org/manga?${titleParam}limit=24&${orderParam}&contentRating[]=erotica&contentRating[]=pornographic&includes[]=cover_art`;
+  const url = `https://api.mangadex.org/manga?${titleParam}limit=48&${orderParam}&contentRating[]=erotica&contentRating[]=pornographic&includes[]=cover_art`;
 
   try {
     const res = await fetchWithTimeout(url, {
@@ -3332,6 +3410,7 @@ const KNOWN_NSFW_SOURCE_HOMES = {
   hiperdex: 'https://hiperdex.com',
   toonily: 'https://toonily.com',
   manhwa18: 'https://manhwa18.com',
+  manhwa18net: 'https://manhwa18.net',
   manhwa18cc: 'https://manhwa18.cc',
   manytoon: 'https://manytoon.com',
   hentairead: 'https://hentairead.com',
@@ -3340,33 +3419,18 @@ const KNOWN_NSFW_SOURCE_HOMES = {
   imhentai: 'https://imhentai.xxx',
   allporncomic: 'https://allporncomic.com',
   ehentai: 'https://e-hentai.org',
+  nhentaito: 'https://nhentai.to',
+  nhentaixxx: 'https://nhentai.xxx',
 };
 
-async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'popular', query = '', isNsfw = false) {
+async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'popular', query = '', _isNsfw = false) {
   if (!baseHome || !/^https?:\/\//i.test(baseHome)) {
     return { items: [], cloudflareBlocked: false, targetUrl: '', httpStatus: 0, error: 'Missing source URL' };
   }
   const cleanHome = baseHome.replace(/\/+$/, '');
   const q = String(query || '').trim();
-  const candidateUrls = q
-    ? [
-        `${cleanHome}/?s=${encodeURIComponent(q)}&post_type=wp-manga`,
-        `${cleanHome}/search?q=${encodeURIComponent(q)}`,
-        `${cleanHome}/search/?q=${encodeURIComponent(q)}`,
-        `${cleanHome}/?f_search=${encodeURIComponent(q)}`,
-        `${cleanHome}/?s=${encodeURIComponent(q)}`,
-      ]
-    : type === 'latest'
-      ? [
-          `${cleanHome}/manga/?m_orderby=latest`,
-          `${cleanHome}/latest-updates/`,
-          `${cleanHome}/`,
-        ]
-      : [
-          `${cleanHome}/manga/?m_orderby=views`,
-          `${cleanHome}/popular/`,
-          `${cleanHome}/`,
-        ];
+  const { primary: candidateUrls, page2: page2Urls, referer } = getNsfwSourceUrls(sourceLabel, cleanHome, type, q);
+  const wrapServerProxy = (u) => `/api/image-proxy?url=${encodeURIComponent(u)}`;
 
   let baseHost = '';
   try { baseHost = new URL(cleanHome).hostname.replace(/^www\./, '').toLowerCase(); } catch {
@@ -3380,7 +3444,7 @@ async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'pop
   for (const targetUrl of candidateUrls) {
     if (!isValidProxyTarget(targetUrl)) continue;
     try {
-      const res = await fetchWithTimeout(targetUrl, { headers: { ...HEADERS, Referer: `${cleanHome}/` } }, 9000);
+      const res = await fetchWithTimeout(targetUrl, { headers: { ...HEADERS, Referer: referer || `${cleanHome}/` } }, 9000);
       lastStatus = res.status;
       if (res.status === 403 || res.status === 503) {
         cloudflareBlocked = true;
@@ -3393,63 +3457,34 @@ async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'pop
       }
       const html = await res.text();
       if (!html || html.length < 300) continue;
-      if (isBlockedHtmlServer(html)) {
+      if (isBlockedHtmlServer(html, res.status)) {
         cloudflareBlocked = true;
         lastError = `${sourceLabel || baseHost} requested Cloudflare verification`;
         continue;
       }
 
-      const items = [];
-      const seenUrls = new Set();
-      const blocks = html.split(/<div[^>]+class=["'][^"']*(?:page-item-detail|c-tabs-item__content|bsx|utao|manga-item|book-item|itemupdate|gallery|thumb_attr|thumb|gl1t|series-card|entry|item\b)[^"']*["'][^>]*>|<article\b[^>]*>|<tr\b[^>]*>\s*<td[^>]+class=["'][^"']*gl1c/i).slice(1);
-      for (const rawBlock of blocks) {
-        if (items.length >= 24) break;
-        const block = rawBlock.slice(0, 2600);
-        const imgTag = block.match(/<img\b[^>]*>/i)?.[0] || '';
-        if (!imgTag) continue;
-        const imgSrcMatch = imgTag.match(/\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=["']([^"']+)["']/i)
-          || imgTag.match(/\bsrcset=["']([^"'\s,]+)/i);
-        const rawCover = imgSrcMatch ? resolveExtUrlServer(imgSrcMatch[1], cleanHome) : '';
-        if (!rawCover || /logo|favicon|avatar|spinner|loading|placeholder|1x1/i.test(rawCover)) continue;
-
-        const links = [...block.matchAll(/<a\b[^>]*href=["']([^"']+)["']([^>]*)>([\s\S]{0,400}?)<\/a>/gi)];
-        const pref = links.find(l => /\/(?:manga|series|comic|webtoon|manhwa|doujin|book|title|gallery|g)\//i.test(l[1]))
-          || links.find(l => !/\/chapter/i.test(l[1]))
-          || links[0];
-        if (!pref) continue;
-        const mangaUrl = resolveExtUrlServer(pref[1], cleanHome);
-        if (!mangaUrl) continue;
-        try {
-          const u = new URL(mangaUrl);
-          if (!u.hostname.replace(/^www\./, '').toLowerCase().endsWith(baseHost)) continue;
-          if (!u.pathname || u.pathname === '/' || /\/(genre|tag|author|artist|login|register|wp-admin|wp-content|category|feed)\b/i.test(u.pathname)) continue;
-        } catch { continue; }
-        const canonical = mangaUrl.replace(/\/+$/, '');
-        if (seenUrls.has(canonical)) continue;
-        seenUrls.add(canonical);
-
-        const headingMatch = block.match(/<h[1-5][^>]*>([\s\S]*?)<\/h[1-5]>/i);
-        const titleAttrMatch = pref[2]?.match(/\btitle=["']([^"']+)["']/i);
-        const altMatch = imgTag.match(/\balt=["']([^"']+)["']/i);
-        const rawCandidate = headingMatch?.[1] || titleAttrMatch?.[1] || pref[3]?.replace(/<[^>]+>/g, ' ').trim() || altMatch?.[1] || canonical.split('/').pop()?.replace(/[-_]+/g, ' ');
-        const title = cleanTitle(decodeHtml(String(rawCandidate || '').replace(/<[^>]+>/g, ' ').trim()));
-        if (!title || title.length < 2) continue;
-
-        items.push({
-          id: `ext:${encodeExtTokenServer(cleanHome)}:${encodeExtTokenServer(mangaUrl)}`,
-          title,
-          englishTitle: title,
-          coverUrl: `/api/image-proxy?url=${encodeURIComponent(rawCover)}`,
-          rawCoverUrl: rawCover,
-          sourceName: sourceLabel || baseHost,
-          homeUrl: cleanHome,
-          mangaUrl,
-          status: 'Ongoing',
-          tags: isNsfw ? ['18+ Adult', sourceLabel || baseHost] : ['Manga', sourceLabel || baseHost],
-          ...(isNsfw ? { contentWarning: 'CONTENT_WARNING_NSFW', isNsfw: true } : {}),
-        });
-      }
+      const items = parseNsfwListingHtml(html, cleanHome, { name: sourceLabel || baseHost }, { limit: 40, wrapCover: wrapServerProxy });
       if (items.length > 0) {
+        // Fetch page 2 for richer collection depth when page 1 succeeded cleanly
+        if (items.length < 28 && Array.isArray(page2Urls) && page2Urls[0] && isValidProxyTarget(page2Urls[0])) {
+          try {
+            const p2Res = await fetchWithTimeout(page2Urls[0], { headers: { ...HEADERS, Referer: targetUrl } }, 5500);
+            if (p2Res.ok) {
+              const p2Html = await p2Res.text();
+              if (p2Html && !isBlockedHtmlServer(p2Html, p2Res.status)) {
+                const seenIds = new Set(items.map(it => it.id));
+                const more = parseNsfwListingHtml(p2Html, cleanHome, { name: sourceLabel || baseHost }, { limit: 24, wrapCover: wrapServerProxy });
+                for (const m of more) {
+                  if (items.length >= 40) break;
+                  if (!seenIds.has(m.id)) {
+                    seenIds.add(m.id);
+                    items.push(m);
+                  }
+                }
+              }
+            }
+          } catch {}
+        }
         return { items, cloudflareBlocked: false, targetUrl, httpStatus: res.status, error: null };
       }
     } catch (e) {
@@ -3478,7 +3513,7 @@ async function fetchNsfwSourceListingsDetailedServer(sourceId, type = 'popular',
 
   // Strict 18+ AniList Source (never substitute another source)
   if (s === 'anilist_nsfw' || s.includes('anilist')) {
-    const aniNsfwCacheKey = `ani_nsfw_${type}_${q.toLowerCase()}`;
+    const aniNsfwCacheKey = `ani_nsfw_v2_${type}_${q.toLowerCase()}`;
     const cachedAniNsfw = getCached(aniNsfwCacheKey);
     if (Array.isArray(cachedAniNsfw) && cachedAniNsfw.length > 0) {
       return { items: cachedAniNsfw, sourceId, sourceUrl: 'https://anilist.co', cloudflareBlocked: false, error: null, code: 'ok' };
@@ -3486,7 +3521,7 @@ async function fetchNsfwSourceListingsDetailedServer(sourceId, type = 'popular',
     try {
       const aniQuery = `
         query ($search: String, $sort: [MediaSort]) {
-          Page(page: 1, perPage: 20) {
+          Page(page: 1, perPage: 50) {
             media(type: MANGA, isAdult: true, search: $search, sort: $sort) {
               id
               title { english romaji native }
@@ -3613,105 +3648,46 @@ async function fetchNsfwSourceListingsDetailedServer(sourceId, type = 'popular',
     } catch (e) {
       errReason = e?.message || 'NHentai connection timed out';
     }
-    // Try NHentai HTML page if JSON endpoint was blocked/failed
     const htmlTarget = q ? `${nhHome}/search/?q=${encodeURIComponent(q)}` : `${nhHome}/`;
-    const htmlTry = await fetchGenericSiteListingsServer(nhHome, 'NHentai', type, q, true);
-    if (htmlTry.items.length > 0) {
-      return { items: htmlTry.items, sourceId, sourceUrl: htmlTry.targetUrl || htmlTarget, cloudflareBlocked: false, error: null, code: 'ok' };
+    const nhHtmlTry = await fetchGenericSiteListingsServer(nhHome, 'NHentai', type, q, true);
+    if (nhHtmlTry.items.length > 0) {
+      return { items: nhHtmlTry.items, sourceId, sourceUrl: nhHtmlTry.targetUrl || htmlTarget, cloudflareBlocked: false, error: null, code: 'ok' };
+    }
+    // Try official mirrors (nhentai.to, nhentai.xxx) when nhentai.net returns Cloudflare 403
+    for (const [mirrorLabel, mirrorHome] of [['NHentai (.to)', 'https://nhentai.to'], ['NHentai (.xxx)', 'https://nhentai.xxx']]) {
+      const mirrorTry = await fetchGenericSiteListingsServer(mirrorHome, mirrorLabel, type, q, true);
+      if (mirrorTry.items.length > 0) {
+        return {
+          items: mirrorTry.items.map(it => ({ ...it, sourceName: 'NHentai' })),
+          sourceId,
+          sourceUrl: mirrorTry.targetUrl || mirrorHome,
+          cloudflareBlocked: false,
+          error: null,
+          code: 'ok',
+        };
+      }
     }
     return {
       items: [],
       sourceId,
       sourceUrl: htmlTarget,
-      cloudflareBlocked: cfBlocked || htmlTry.cloudflareBlocked,
-      error: errReason || htmlTry.error || 'NHentai is unreachable or blocked on this network. Open in WebView to verify.',
-      code: (cfBlocked || htmlTry.cloudflareBlocked) ? 'cloudflare_blocked' : 'unreachable',
+      cloudflareBlocked: cfBlocked || nhHtmlTry.cloudflareBlocked,
+      error: errReason || nhHtmlTry.error || 'NHentai is unreachable or blocked on this network. Open in WebView to verify.',
+      code: (cfBlocked || nhHtmlTry.cloudflareBlocked) ? 'cloudflare_blocked' : 'unreachable',
     };
   }
 
-  // Strict Manga18fx Source (never substitute another source)
+  // Strict Manga18fx Source (using /hot-manga, /, /search?q=... + page 2 pagination)
   if (s.includes('manga18fx') || s === 'manga18') {
-    const targetUrl = q
-      ? `https://manga18fx.com/search?q=${encodeURIComponent(q)}`
-      : (type === 'latest' ? 'https://manga18fx.com/latest-releases' : 'https://manga18fx.com/popular-manga');
-    try {
-      const res = await fetchWithTimeout(targetUrl, { headers: { ...HEADERS, Referer: 'https://manga18fx.com/' } }, 9500);
-      if (res.status === 403 || res.status === 503) {
-        return {
-          items: [],
-          sourceId,
-          sourceUrl: targetUrl,
-          cloudflareBlocked: true,
-          error: `Manga18fx requested Cloudflare verification (HTTP ${res.status}). Open in WebView to unlock.`,
-          code: 'cloudflare_blocked',
-        };
-      }
-      if (res.ok) {
-        const html = await res.text();
-        if (isBlockedHtmlServer(html)) {
-          return {
-            items: [],
-            sourceId,
-            sourceUrl: targetUrl,
-            cloudflareBlocked: true,
-            error: 'Manga18fx requested Cloudflare verification. Open in WebView to unlock.',
-            code: 'cloudflare_blocked',
-          };
-        }
-        const items = [];
-        const seenSlugs = new Set();
-        const regex = /<div class="(?:bsx-item|page-item-detail|bixbox)[\s\S]{0,1800}?<a[^>]+href="(?:https?:\/\/manga18fx\.com)?\/manga\/([^"#?/]+)\/?"[^>]*?(?:title="([^"]+)")?[\s\S]{0,800}?<img [^>]*(?:data-src|data-lazy-src|src)="([^"]+)"/gi;
-        for (const m of html.matchAll(regex)) {
-          const slug = m[1];
-          if (!slug || seenSlugs.has(slug)) continue;
-          seenSlugs.add(slug);
-          const rawTitle = m[2] || slug.replace(/-/g, ' ');
-          const title = cleanTitle(decodeHtml(rawTitle));
-          let rawCover = m[3];
-          if (rawCover && rawCover.startsWith('//')) rawCover = `https:${rawCover}`;
-          items.push({
-            id: `m18:${slug}`,
-            rawId: slug,
-            title,
-            englishTitle: title,
-            coverUrl: rawCover ? `/api/image-proxy?url=${encodeURIComponent(rawCover)}` : getFallbackCover(title),
-            rawCoverUrl: rawCover,
-            sourceName: 'Manga18fx',
-            homeUrl: 'https://manga18fx.com',
-            mangaUrl: `https://manga18fx.com/manga/${slug}`,
-            status: 'Ongoing',
-            tags: ['18+ Adult', 'Manhwa', 'Webtoon'],
-            contentWarning: 'CONTENT_WARNING_NSFW',
-            isNsfw: true,
-          });
-        }
-        return {
-          items,
-          sourceId,
-          sourceUrl: targetUrl,
-          cloudflareBlocked: false,
-          error: items.length === 0 ? (q ? `No titles found on Manga18fx for "${q}"` : 'No items returned by Manga18fx') : null,
-          code: items.length > 0 ? 'ok' : 'empty',
-        };
-      }
-      return {
-        items: [],
-        sourceId,
-        sourceUrl: targetUrl,
-        cloudflareBlocked: false,
-        error: `Manga18fx returned HTTP ${res.status}`,
-        code: 'http_error',
-      };
-    } catch (e) {
-      return {
-        items: [],
-        sourceId,
-        sourceUrl: targetUrl,
-        cloudflareBlocked: false,
-        error: e?.message || 'Manga18fx connection timed out',
-        code: 'unreachable',
-      };
-    }
+    const res = await fetchGenericSiteListingsServer('https://manga18fx.com', 'Manga18fx', type, q, true);
+    return {
+      items: res.items,
+      sourceId,
+      sourceUrl: res.targetUrl || 'https://manga18fx.com/',
+      cloudflareBlocked: res.cloudflareBlocked,
+      error: res.items.length > 0 ? null : (res.error || (q ? `No titles found on Manga18fx for "${q}"` : 'No items returned by Manga18fx')),
+      code: res.items.length > 0 ? 'ok' : (res.cloudflareBlocked ? 'cloudflare_blocked' : (q ? 'empty' : 'unreachable')),
+    };
   }
 
   if (s === 'toonily' || s.includes('toonily') || resolvedHome.includes('toonily.com')) {
