@@ -11,11 +11,7 @@ import {
   Image as ImageIcon,
   List,
   ArrowUpDown,
-  Tag,
   Plus,
-  Check,
-  MoreVertical,
-  SlidersHorizontal,
   FolderPlus,
   HardDrive
 } from 'lucide-react';
@@ -53,10 +49,22 @@ export default function LibraryView({
     const refreshDownloads = () => {
       setDownloadedMangaList(getAllDownloadedManga() || []);
     };
+    const refreshCategories = () => {
+      const nextCategories = getCategories();
+      setCategories(nextCategories);
+      setActiveCategory((prev) =>
+        prev !== 'All' && prev !== 'Downloads' && !nextCategories.includes(prev) ? 'All' : prev
+      );
+    };
     refreshDownloads();
+    refreshCategories();
     if (typeof window === 'undefined') return undefined;
     window.addEventListener('kuroneko:downloads_updated', refreshDownloads);
-    return () => window.removeEventListener('kuroneko:downloads_updated', refreshDownloads);
+    window.addEventListener('kuroneko:categories_updated', refreshCategories);
+    return () => {
+      window.removeEventListener('kuroneko:downloads_updated', refreshDownloads);
+      window.removeEventListener('kuroneko:categories_updated', refreshCategories);
+    };
   }, []);
 
   const downloadedCountMap = useMemo(() => {
@@ -80,9 +88,9 @@ export default function LibraryView({
   };
 
   const handleAddCategory = () => {
-    if (!newCategoryName.trim()) return;
     const trimmed = newCategoryName.trim();
-    if (!categories.includes(trimmed)) {
+    if (!trimmed || /^(all|downloads)$/i.test(trimmed)) return;
+    if (!categories.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
       const updated = [...categories, trimmed];
       setCategories(updated);
       saveCategories(updated);
@@ -104,17 +112,24 @@ export default function LibraryView({
     return true;
   });
 
-  const rawHistory = getHistory();
-  const history = Array.isArray(rawHistory) ? rawHistory : [];
-  const rawUpdates = getUpdates();
-  const updates = Array.isArray(rawUpdates) ? rawUpdates : [];
+  const history = useMemo(() => {
+    const rawHistory = getHistory();
+    return Array.isArray(rawHistory) ? rawHistory : [];
+  }, []);
+  const updates = useMemo(() => {
+    const rawUpdates = getUpdates();
+    return Array.isArray(rawUpdates) ? rawUpdates : [];
+  }, []);
 
-  const updatesByManga = new Map();
-  updates.forEach((u) => {
-    if (!u.read) {
-      updatesByManga.set(u.mangaId, u);
-    }
-  });
+  const updatesByManga = useMemo(() => {
+    const map = new Map();
+    updates.forEach((u) => {
+      if (!u.read) {
+        map.set(u.mangaId, u);
+      }
+    });
+    return map;
+  }, [updates]);
 
   const historyMap = useMemo(() => {
     const map = new Map();
@@ -789,7 +804,7 @@ export default function LibraryView({
                             'On Hold': 'on_hold',
                             'Favorites': 'favorite',
                           };
-                          onUpdateStatus(item.id, { ...item, category: newCat }, statusMap[newCat] || newCat.toLowerCase());
+                          onUpdateStatus(item.id, { ...item, category: newCat }, statusMap[newCat] || 'reading');
                         }}
                         className="bg-transparent text-[10px] text-slate-400 hover:text-slate-200 focus:outline-none cursor-pointer max-w-[90px] truncate"
                       >

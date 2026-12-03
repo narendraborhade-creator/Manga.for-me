@@ -51,9 +51,11 @@ export default function UpdatesView({
     return updates.filter((u) => !u.read);
   }, [updates, filterUnreadOnly]);
 
+  const [referenceTime] = useState(() => Date.now());
+
   // Group chronologically: Today, Yesterday, This Week, Older
   const groupedUpdates = useMemo(() => {
-    const now = new Date();
+    const now = new Date(referenceTime);
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const yesterday = today - 86400000;
     const thisWeek = today - 86400000 * 7;
@@ -66,7 +68,7 @@ export default function UpdatesView({
     };
 
     filteredUpdates.forEach((item) => {
-      const time = new Date(item.detectedAt || item.publishedAt || Date.now()).getTime();
+      const time = new Date(item.detectedAt || item.publishedAt || referenceTime).getTime();
       if (time >= today) {
         groups.Today.push(item);
       } else if (time >= yesterday) {
@@ -78,8 +80,8 @@ export default function UpdatesView({
       }
     });
 
-    return Object.entries(groups).filter(([_, items]) => items.length > 0);
-  }, [filteredUpdates]);
+    return Object.entries(groups).filter(([, items]) => items.length > 0);
+  }, [filteredUpdates, referenceTime]);
 
   const unreadCount = useMemo(() => {
     return updates.filter((u) => !u.read).length;

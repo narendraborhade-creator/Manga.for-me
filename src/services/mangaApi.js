@@ -3,6 +3,7 @@
  * Connects to the integrated complete manga provider with automatic fallback protection
  */
 
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import {
   parseNsfwGalleryOrInertiaDetails,
   parseNsfwSpecialChapterImages,
@@ -1108,7 +1109,6 @@ export const KNOWN_CHAPTER_COUNTS = {
   'world\'s strongest troll': 197,
   'worlds strongest troll': 197,
   'the world\'s strongest troll': 197,
-  'mount hua': 150,
   'demon slayer': 205,
   'attack on titan': 139,
   'hunter x hunter': 400,
@@ -1323,20 +1323,21 @@ export function getReliableCoverUrl(title, currentUrl, options = {}) {
   let validCurrent = '';
   if (currentUrl && typeof currentUrl === 'string') {
     const unwrapped = unwrapProxyUrl(currentUrl);
+    const safeUnwrapped = unwrapped ? sanitizeSafeUrl(unwrapped, { allowSafeImageData: true }) : '';
     if (
-      unwrapped &&
-      !unwrapped.includes('nocover') &&
-      !unwrapped.includes('placeholder') &&
-      !unwrapped.startsWith('data:image/svg+xml') &&
-      !isKnownBrokenUrl(unwrapped)
+      safeUnwrapped &&
+      !safeUnwrapped.includes('nocover') &&
+      !safeUnwrapped.includes('placeholder') &&
+      !safeUnwrapped.startsWith('data:image/svg+xml') &&
+      !isKnownBrokenUrl(safeUnwrapped)
     ) {
-      validCurrent = currentUrl;
-      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|pornwa|manhwa18|hentaifox|nhentaimg|supercdn\.site|ehgt\.org|hath\.network|hentai|imhentai|asmhentai|bato|wp-content/i.test(unwrapped);
+      validCurrent = currentUrl.startsWith('/api/image-proxy?') ? currentUrl : safeUnwrapped;
+      const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|pornwa|manhwa18|hentaifox|nhentaimg|supercdn\.site|ehgt\.org|hath\.network|hentai|imhentai|asmhentai|bato|wp-content/i.test(safeUnwrapped);
       if (isNsfw || hasExternalNsfwHost) {
         if (typeof window !== 'undefined' && (window.location.hostname.includes('github.io') || !getApiBaseUrl())) {
-          return unwrapped;
+          return safeUnwrapped;
         }
-        return currentUrl;
+        return validCurrent;
       }
     }
   }
@@ -1752,7 +1753,6 @@ export const KNOWN_SERIES_TITLES = {
   '01j76xydez7sz9t0151sz47g74': 'Return of the Mount Hua Sect',
   '01j76xyd3q2q7hyymb3fsdpskc': 'Teenage Mercenary',
   '01j76xyea95pg5avmckc9tk492': 'Mercenary Enrollment',
-  '01j76xygvnheer7g6m90c6yctw': "World's Strongest Troll",
   '01j76xyemwa55c7xtzhp1hnarm': 'Dandadan',
   '01j76xyfd97drqqkk75fzb7pqh': 'Gachiakuta',
   '01j76xycvrsnny2c2qh721967b': 'Chained Soldier',
@@ -1996,16 +1996,7 @@ export function parseExtId(rawId) {
 }
 
 function resolveExtUrl(rawUrl, baseUrl) {
-  if (!rawUrl || typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith('javascript:') || trimmed.startsWith('#') || trimmed.startsWith('data:')) {
-    return trimmed.startsWith('data:') ? trimmed : '';
-  }
-  try {
-    return new URL(trimmed, baseUrl).toString();
-  } catch {
-    return '';
-  }
+  return sanitizeSafeUrl(rawUrl, { baseUrl, allowSafeImageData: true });
 }
 
 /**
@@ -2317,7 +2308,7 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
     const tryServerToonily = async () => {
       const apiBase = getApiBaseUrl();
       const endpoints = apiBase
-        ? [`${apiBase}/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`, `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`]
+        ? [`${apiBase}/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`, `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`]
         : [
             `/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`,
             `/.netlify/functions/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`,
@@ -3064,17 +3055,20 @@ export async function fetchMangaChapters(mangaId, order = 'desc', refresh = fals
     const details = await fetchMangaDetails(mangaId, refresh);
     let chapters = Array.isArray(details?.chapters) ? [...details.chapters] : [];
 
-    if (chapters.length === 0 && mangaId) {
+    if ((chapters.length === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false)) && mangaId) {
       try {
-        const { getDownloadedChaptersForManga } = await import('./downloadManager.js');
-        const offlineMap = getDownloadedChaptersForManga(mangaId) || {};
-        chapters = Object.values(offlineMap).map((m) => ({
+        const { getDownloadedChaptersForMangaByAliases } = await import('./downloadManager.js');
+        const offlineMap = getDownloadedChaptersForMangaByAliases([mangaId, details?.aliasId].filter(Boolean)) || {};
+        const offlineChapters = Object.values(offlineMap).map((m) => ({
           id: m.chapterId,
           chapter: m.chapterNumber || '1',
           title: m.chapterTitle || '',
           group: m.sourceName || 'Offline Saved',
           publishedAt: m.downloadedAt || null,
         }));
+        if (offlineChapters.length > 0 && (chapters.length === 0 || (typeof navigator !== 'undefined' && navigator.onLine === false))) {
+          chapters = offlineChapters;
+        }
       } catch {}
     }
 
@@ -3208,6 +3202,10 @@ export function isBlockedChallengeHtml(html, status = 200) {
 }
 
 export async function fetchClientPage(targetUrl, options = {}) {
+  const safeTargetUrl = sanitizeSafeUrl(targetUrl, { allowHttp: true });
+  if (!safeTargetUrl) {
+    return { ok: false, status: 400, text: '', html: '', finalUrl: '', cloudflareBlocked: false, error: 'Blocked unsafe URL' };
+  }
   const {
     method = 'GET',
     referer = '',
@@ -3216,6 +3214,7 @@ export async function fetchClientPage(targetUrl, options = {}) {
     contentType = '',
     timeoutMs = 5500,
   } = options || {};
+  targetUrl = safeTargetUrl;
 
   let sawCloudflare = false;
   let lastStatus = 0;

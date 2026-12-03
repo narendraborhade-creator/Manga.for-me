@@ -2,8 +2,45 @@ import { getApiBaseUrl } from '../../services/mangaApi';
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronLeft, ChevronRight, RotateCw } from 'lucide-react';
 
+function getProxyUrl(raw) {
+  if (!raw) return '';
+  const baseUrl = getApiBaseUrl();
+  if (baseUrl) {
+    return `${baseUrl}/api/image-proxy?url=${encodeURIComponent(raw)}`;
+  }
+  return `/api/image-proxy?url=${encodeURIComponent(raw)}`;
+}
+
+function resolveFallbackImageSrc({ page, currentSrc, sourceUrl, retryRef }) {
+  if (!page) return null;
+  const targetUrl = page.originalUrl || page.url || '';
+  if (retryRef.current === 0) {
+    retryRef.current = 1;
+    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
+      try {
+        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, sourceUrl || '');
+        if (b64 && b64.startsWith('data:image/')) {
+          return b64;
+        }
+      } catch {}
+    }
+    if (getApiBaseUrl() || (typeof window !== 'undefined' && window.AndroidBridge)) {
+      return getProxyUrl(targetUrl);
+    }
+    if (targetUrl && currentSrc !== targetUrl && /^https?:\/\//i.test(targetUrl)) {
+      return targetUrl;
+    }
+  }
+  if (retryRef.current <= 1 && targetUrl && !targetUrl.startsWith('data:') && !targetUrl.includes('/api/image-proxy')) {
+    retryRef.current = 2;
+    return `https://images.weserv.nl/?url=${encodeURIComponent(targetUrl)}`;
+  }
+  return null;
+}
+
 export default function SinglePageView({
   loadedChapters,
+  activeChapterId = null,
   singlePageNum,
   setSinglePageNum,
   setActivePageNumber,
@@ -12,23 +49,26 @@ export default function SinglePageView({
   handleReaderTap,
   prevChapter,
   nextChapter,
-  settings = {},
-  checkForNewChapters,
-  isCheckingUpdates,
-  newChapterAlert
+  settings = {}
 }) {
   const [hasError, setHasError] = useState(false);
   const [isReloading, setIsReloading] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [currentSrc, setCurrentSrc] = useState('');
   const retriedCountRef = useRef(0);
+  const [secondSrc, setSecondSrc] = useState('');
+  const [secondError, setSecondError] = useState(false);
+  const secondRetriedCountRef = useRef(0);
 
+  const activeChapter =
+    loadedChapters.find((ch) => String(ch.id) === String(activeChapterId)) || loadedChapters[0];
   const isSpread = settings?.readingMode === 'spread';
-  const totalPages = loadedChapters[0]?.pages?.length || 0;
+  const totalPages = activeChapter?.pages?.length || 0;
 
-  const curPage = loadedChapters[0]?.pages?.[singlePageNum - 1];
-  const secondPage = isSpread && singlePageNum < totalPages ? loadedChapters[0]?.pages?.[singlePageNum] : null;
-  const chapterId = loadedChapters[0]?.id;
+  const curPage = activeChapter?.pages?.[singlePageNum - 1];
+  const secondPage = isSpread && singlePageNum < totalPages ? activeChapter?.pages?.[singlePageNum] : null;
+  const chapterId = activeChapter?.id;
+  const chapterSourceUrl = activeChapter?.sourceUrl || '';
 
   useEffect(() => {
     if (curPage) {
@@ -38,16 +78,16 @@ export default function SinglePageView({
       setIsLoaded(false);
       retriedCountRef.current = 0;
     }
-  }, [curPage, singlePageNum, chapterId]);
-
-  const getProxyUrl = (raw) => {
-    if (!raw) return '';
-    const baseUrl = getApiBaseUrl();
-    if (baseUrl) {
-      return `${baseUrl}/api/image-proxy?url=${encodeURIComponent(raw)}`;
+    if (secondPage) {
+      setSecondSrc(secondPage.url || '');
+      setSecondError(false);
+      secondRetriedCountRef.current = 0;
+    } else {
+      setSecondSrc('');
+      setSecondError(false);
+      secondRetriedCountRef.current = 0;
     }
-    return `/api/image-proxy?url=${encodeURIComponent(raw)}`;
-  };
+  }, [curPage, secondPage, singlePageNum, chapterId]);
 
   const handleManualReload = () => {
     if (!curPage) return;
@@ -57,7 +97,7 @@ export default function SinglePageView({
     const targetUrl = curPage.originalUrl || curPage.url;
     if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
       try {
-        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, loadedChapters[0]?.sourceUrl || '');
+        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, chapterSourceUrl);
         if (b64 && b64.startsWith('data:image/')) {
           setCurrentSrc(b64);
           return;
@@ -71,37 +111,33 @@ export default function SinglePageView({
   };
 
   const handleImageError = () => {
-    if (!curPage) return;
-    const targetUrl = curPage.originalUrl || curPage.url || '';
-    if (retriedCountRef.current === 0) {
-      retriedCountRef.current = 1;
-      if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
-        try {
-          const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, loadedChapters[0]?.sourceUrl || '');
-          if (b64 && b64.startsWith('data:image/')) {
-            setCurrentSrc(b64);
-            return;
-          }
-        } catch {}
-      }
-      if (getApiBaseUrl() || (typeof window !== 'undefined' && window.AndroidBridge)) {
-        setCurrentSrc(getProxyUrl(targetUrl));
-        return;
-      }
-      if (targetUrl && currentSrc !== targetUrl && /^https?:\/\//i.test(targetUrl)) {
-        setCurrentSrc(targetUrl);
-        return;
-      }
-    }
-    if (retriedCountRef.current <= 1 && targetUrl && !targetUrl.startsWith('data:') && !targetUrl.includes('/api/image-proxy')) {
-      retriedCountRef.current = 2;
-      const fallbackUrl = `https://images.weserv.nl/?url=${encodeURIComponent(targetUrl)}`;
-      setCurrentSrc(fallbackUrl);
+    const nextSrc = resolveFallbackImageSrc({
+      page: curPage,
+      currentSrc,
+      sourceUrl: chapterSourceUrl,
+      retryRef: retriedCountRef,
+    });
+    if (nextSrc) {
+      setCurrentSrc(nextSrc);
       return;
     }
     setHasError(true);
     setIsReloading(false);
     setIsLoaded(false);
+  };
+
+  const handleSecondImageError = () => {
+    const nextSrc = resolveFallbackImageSrc({
+      page: secondPage,
+      currentSrc: secondSrc,
+      sourceUrl: chapterSourceUrl,
+      retryRef: secondRetriedCountRef,
+    });
+    if (nextSrc) {
+      setSecondSrc(nextSrc);
+      return;
+    }
+    setSecondError(true);
   };
 
   const handleImageLoad = () => {
@@ -110,7 +146,7 @@ export default function SinglePageView({
     setIsLoaded(true);
   };
 
-  if (!loadedChapters[0]?.pages?.length) return null;
+  if (!activeChapter?.pages?.length) return null;
 
   return (
     <div className={`flex flex-col items-center justify-center w-full ${isSpread ? 'max-w-6xl' : 'max-w-4xl'} px-0 sm:px-4 select-none my-auto`}>
@@ -163,12 +199,31 @@ export default function SinglePageView({
               className="w-1/2 max-h-[88vh] object-contain"
             />
             {/* Page 2 */}
-            <img
-              src={secondPage.url}
-              alt={`Page ${singlePageNum + 1}`}
-              referrerPolicy="no-referrer"
-              className="w-1/2 max-h-[88vh] object-contain"
-            />
+            {secondError ? (
+              <div className="w-1/2 min-h-[260px] flex flex-col items-center justify-center bg-slate-900/90 border border-white/10 rounded-xl p-4 text-center space-y-2">
+                <span className="text-xs font-bold text-slate-300">Page {singlePageNum + 1} failed</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    secondRetriedCountRef.current = 0;
+                    setSecondError(false);
+                    setSecondSrc(getProxyUrl(secondPage.originalUrl || secondPage.url));
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <img
+                src={secondSrc || secondPage.url}
+                alt={`Page ${singlePageNum + 1}`}
+                referrerPolicy="no-referrer"
+                onError={handleSecondImageError}
+                className="w-1/2 max-h-[88vh] object-contain"
+              />
+            )}
           </div>
         ) : (
           <img
@@ -221,7 +276,7 @@ export default function SinglePageView({
         />
 
         <button
-          disabled={singlePageNum >= totalPages && !nextChapter}
+          disabled={(isSpread ? singlePageNum + 1 >= totalPages : singlePageNum >= totalPages) && !nextChapter}
           onClick={handleSinglePageNext}
           className="p-2 rounded-xl bg-slate-900 border border-white/10 disabled:opacity-30 cursor-pointer"
         >

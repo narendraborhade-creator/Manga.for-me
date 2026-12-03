@@ -2,7 +2,7 @@ import { getApiBaseUrl, isRedundantChapterTitle } from '../../services/mangaApi'
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronLeft, ChevronRight, Loader2, AlertCircle, RotateCw, Check, Home, Sparkles } from 'lucide-react';
 
-function WebtoonPageItem({ p, ch, idx, chIdx, settings }) {
+function WebtoonPageItem({ p, ch, idx, settings }) {
   const safeUrl = p?.url || '';
   const [hasError, setHasError] = useState(false);
   const [isReloading, setIsReloading] = useState(false);

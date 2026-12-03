@@ -1,3 +1,5 @@
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
+
 // LocalStorage Keys
 const KEYS = {
   BOOKMARKS: 'kuroneko_bookmarks_v1',
@@ -37,9 +39,19 @@ function safeGet(key, fallback) {
 function safeSet(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch (e) {
     console.error(`Error saving ${key} to storage:`, e);
+    return false;
   }
+}
+
+function getSourceBucket(id = '') {
+  const s = String(id || '').toLowerCase();
+  const colon = s.indexOf(':');
+  if (colon > 0) return s.slice(0, colon);
+  if (/^[0-9]+\//.test(s)) return 'mp';
+  return '';
 }
 
 // ----------------- BOOKMARKS & LIBRARY -----------------
@@ -47,80 +59,67 @@ function getNormalizedMangaKey(id, title, englishTitle) {
   const raw = englishTitle || title || id || '';
   return raw
     .toLowerCase()
-    .replace(/^(vortex|asura|webtoon|weebcentral|mangadex|mangakakalot|kakamanga|mangapill|wc|mk|md)\s*:\s*/i, '')
+    .replace(/^(vortex|asura|webtoon|weebcentral|mangadex|mangakakalot|kakamanga|mangapill|toonily|wc|mk|md|kat|m18)\s*:\s*/i, '')
     .replace(/[^a-z0-9]+/g, '');
 }
 
 export const getBookmarks = () => {
   const raw = safeGet(KEYS.BOOKMARKS, {});
-  // Deduplicate bookmarks by normalized title to prevent duplicate cards in library
-  const deduped = {};
-  const seenTitles = new Map();
-
+  const cleaned = {};
   for (const [key, b] of Object.entries(raw)) {
     if (!b || (!b.id && !b.title)) continue;
-    const normKey = getNormalizedMangaKey(b.id, b.title, b.englishTitle);
-    if (normKey) {
-      if (seenTitles.has(normKey)) {
-        // Already seen this manga: keep the newer or preferred entry
-        const existingKey = seenTitles.get(normKey);
-        const existing = deduped[existingKey];
-        const existingTime = new Date(existing.updatedAt || 0).getTime();
-        const curTime = new Date(b.updatedAt || 0).getTime();
-        if (curTime > existingTime) {
-          delete deduped[existingKey];
-          deduped[key] = b;
-          seenTitles.set(normKey, key);
-        }
-        continue;
-      }
-      seenTitles.set(normKey, key);
-    }
-    deduped[key] = b;
+    cleaned[key] = b;
   }
-  return deduped;
+  return cleaned;
 };
 
 export const setBookmark = (mangaId, mangaData, status = 'reading') => {
   if (!mangaId || !mangaData) return getBookmarks();
   const bookmarks = getBookmarks();
-  const targetNorm = getNormalizedMangaKey(mangaId, mangaData.title, mangaData.englishTitle);
+  const existingEntry = bookmarks[mangaId];
+  let preservedCategory = existingEntry?.category || null;
 
-  // Check if this manga is already bookmarked under an alias/alternate provider ID
-  if (targetNorm) {
-    for (const [k, existing] of Object.entries(bookmarks)) {
-      if (k !== mangaId && getNormalizedMangaKey(existing.id, existing.title, existing.englishTitle) === targetNorm) {
-        delete bookmarks[k]; // Remove duplicate alias
-      }
+  // Coalesce only explicit aliases or identical source+normalized-title keys (preserving user's category)
+  const targetNorm = getNormalizedMangaKey(mangaId, mangaData.title, mangaData.englishTitle);
+  const targetBucket = getSourceBucket(mangaId);
+  for (const [k, existing] of Object.entries(bookmarks)) {
+    if (k === mangaId) continue;
+    const isExplicitAlias = (existing.aliasId && existing.aliasId === mangaId) || (mangaData.aliasId && mangaData.aliasId === k);
+    const sameBucketTitle = targetBucket && getSourceBucket(k) === targetBucket && targetNorm &&
+      getNormalizedMangaKey(existing.id, existing.title, existing.englishTitle) === targetNorm;
+    if (isExplicitAlias || sameBucketTitle) {
+      if (!preservedCategory && existing.category) preservedCategory = existing.category;
+      delete bookmarks[k];
     }
   }
 
+  const safeCover = sanitizeSafeUrl(mangaData.coverUrl || existingEntry?.coverUrl || '', { allowSafeImageData: true });
+  const resolvedCategory = mangaData.category !== undefined ? (mangaData.category || null) : preservedCategory;
+
   bookmarks[mangaId] = {
     id: mangaId,
-    title: mangaData.title,
-    englishTitle: mangaData.englishTitle || null,
-    coverUrl: mangaData.coverUrl,
-    latestChapter: mangaData.latestChapter || 'Unknown',
+    aliasId: mangaData.aliasId || existingEntry?.aliasId || null,
+    title: mangaData.title || existingEntry?.title || 'Manga',
+    englishTitle: mangaData.englishTitle ?? existingEntry?.englishTitle ?? null,
+    coverUrl: safeCover,
+    latestChapter: mangaData.latestChapter || existingEntry?.latestChapter || 'Unknown',
     status, // 'reading', 'plan_to_read', 'completed', 'on_hold', 'favorite'
-    category: mangaData.category || null,
+    category: resolvedCategory,
     updatedAt: new Date().toISOString(),
-    rating: mangaData.rating || null,
+    rating: mangaData.rating ?? existingEntry?.rating ?? null,
   };
   safeSet(KEYS.BOOKMARKS, bookmarks);
   return bookmarks;
 };
 
-export const removeBookmark = (mangaId) => {
+export const removeBookmark = (mangaId, title = '', englishTitle = '') => {
   const bookmarks = getBookmarks();
-  const targetNorm = getNormalizedMangaKey(mangaId, '', '');
+  const targetNorm = getNormalizedMangaKey(mangaId, title, englishTitle);
   delete bookmarks[mangaId];
 
-  // Also remove any duplicate alias that shares the same normalized key
-  if (targetNorm) {
-    for (const [k, b] of Object.entries(bookmarks)) {
-      if (getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm) {
-        delete bookmarks[k];
-      }
+  for (const [k, b] of Object.entries(bookmarks)) {
+    if (b.aliasId === mangaId || (title && targetNorm && getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm)) {
+      delete bookmarks[k];
     }
   }
 
@@ -128,23 +127,23 @@ export const removeBookmark = (mangaId) => {
   return bookmarks;
 };
 
-export const isBookmarked = (mangaId) => {
+export const isBookmarked = (mangaId, title = '', englishTitle = '') => {
+  if (!mangaId) return false;
   const bookmarks = getBookmarks();
   if (bookmarks[mangaId]) return true;
-  const targetNorm = getNormalizedMangaKey(mangaId, '', '');
-  if (!targetNorm) return false;
+  const targetNorm = getNormalizedMangaKey(mangaId, title, englishTitle);
   return Object.values(bookmarks).some(
-    (b) => getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm
+    (b) => b.aliasId === mangaId || (targetNorm && getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm)
   );
 };
 
-export const getBookmarkStatus = (mangaId) => {
+export const getBookmarkStatus = (mangaId, title = '', englishTitle = '') => {
+  if (!mangaId) return null;
   const bookmarks = getBookmarks();
   if (bookmarks[mangaId]) return bookmarks[mangaId].status;
-  const targetNorm = getNormalizedMangaKey(mangaId, '', '');
-  if (!targetNorm) return null;
+  const targetNorm = getNormalizedMangaKey(mangaId, title, englishTitle);
   const found = Object.values(bookmarks).find(
-    (b) => getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm
+    (b) => b.aliasId === mangaId || (targetNorm && getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm)
   );
   return found?.status || null;
 };
@@ -273,11 +272,15 @@ export const saveReaderSettings = (settings) => {
 export const exportData = () => {
   return JSON.stringify(
     {
-      version: 1,
+      version: 2,
       bookmarks: getBookmarks(),
       history: getHistory(),
       lastRead: getLastRead(),
       readerSettings: getReaderSettings(),
+      categories: getCategories(),
+      libraryDisplayMode: getLibraryDisplayMode(),
+      librarySort: getLibrarySort(),
+      tracking: getMihonTracking(),
       exportedAt: new Date().toISOString(),
     },
     null,
@@ -288,11 +291,54 @@ export const exportData = () => {
 export const importData = (jsonString) => {
   try {
     const data = JSON.parse(jsonString);
-    if (data.bookmarks) safeSet(KEYS.BOOKMARKS, data.bookmarks);
-    if (data.history) safeSet(KEYS.HISTORY, data.history);
-    if (data.lastRead) safeSet(KEYS.LAST_READ, data.lastRead);
-    if (data.readerSettings) safeSet(KEYS.READER_SETTINGS, data.readerSettings);
-    if (data.updates) safeSet(KEYS.UPDATES, data.updates);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+
+    const cleanCover = (u) => {
+      if (!u || typeof u !== 'string') return '';
+      if (u.startsWith('/api/image-proxy?')) return u;
+      return sanitizeSafeUrl(u, { allowSafeImageData: true }) || '';
+    };
+
+    if (data.bookmarks && typeof data.bookmarks === 'object' && !Array.isArray(data.bookmarks)) {
+      const sanitizedBookmarks = {};
+      for (const [k, b] of Object.entries(data.bookmarks)) {
+        if (!k || !b || typeof b !== 'object' || k === '__proto__' || k === 'constructor') continue;
+        sanitizedBookmarks[k] = {
+          ...b,
+          id: String(b.id || k),
+          title: String(b.title || 'Manga'),
+          coverUrl: cleanCover(b.coverUrl),
+        };
+      }
+      safeSet(KEYS.BOOKMARKS, sanitizedBookmarks);
+    }
+    if (Array.isArray(data.history)) {
+      const sanitizedHistory = data.history
+        .filter((h) => h && typeof h === 'object' && h.mangaId)
+        .slice(0, 100)
+        .map((h) => ({ ...h, coverUrl: cleanCover(h.coverUrl) }));
+      safeSet(KEYS.HISTORY, sanitizedHistory);
+    }
+    if (data.lastRead && typeof data.lastRead === 'object' && data.lastRead.mangaId) {
+      safeSet(KEYS.LAST_READ, { ...data.lastRead, coverUrl: cleanCover(data.lastRead.coverUrl) });
+    }
+    if (data.readerSettings && typeof data.readerSettings === 'object' && !Array.isArray(data.readerSettings)) {
+      safeSet(KEYS.READER_SETTINGS, { ...DEFAULT_SETTINGS, ...data.readerSettings });
+    }
+    if (Array.isArray(data.updates)) {
+      safeSet(KEYS.UPDATES, data.updates.slice(0, 50));
+    }
+    if (Array.isArray(data.categories)) {
+      const cleanCats = data.categories
+        .filter((c) => typeof c === 'string' && c.trim() && c.trim().toLowerCase() !== 'downloads')
+        .map((c) => c.trim());
+      if (cleanCats.length > 0) saveCategories(cleanCats);
+    }
+    if (typeof data.libraryDisplayMode === 'string') saveLibraryDisplayMode(data.libraryDisplayMode);
+    if (typeof data.librarySort === 'string') saveLibrarySort(data.librarySort);
+    if (data.tracking && typeof data.tracking === 'object' && !Array.isArray(data.tracking)) {
+      saveMihonTracking(data.tracking);
+    }
     return true;
   } catch (e) {
     console.error('Failed to import data:', e);
@@ -405,13 +451,19 @@ export const getCategories = () => {
 
 export const saveCategories = (categories) => {
   safeSet(KEYS.CATEGORIES, categories);
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('kuroneko:categories_updated', { detail: { categories } }));
+    } catch {}
+  }
 };
 
 export const addCategory = (name) => {
   if (!name || !name.trim()) return getCategories();
   const trimmed = name.trim();
+  if (trimmed.toLowerCase() === 'downloads') return getCategories();
   const cats = getCategories();
-  if (!cats.includes(trimmed)) {
+  if (!cats.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
     cats.push(trimmed);
     saveCategories(cats);
   }

@@ -1,15 +1,17 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Loader2, AlertCircle, ExternalLink, Sparkles, Globe, ShieldAlert } from 'lucide-react';
 import { fetchChapterPages, fetchMangaChapters, getChapterSourceUrl, cleanTitle } from '../services/mangaApi';
-import { 
-  recordReadingProgress, 
-  getReaderSettings, 
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
+import {
+  recordReadingProgress,
+  getReaderSettings,
   saveReaderSettings,
   getReadChaptersForManga,
   isBookmarked,
   setBookmark,
   removeBookmark
 } from '../services/storage';
+import { revokeChapterObjectUrls } from '../services/downloadManager';
 
 import ChapterSelectionModal from './reader/ChapterSelectionModal';
 import ReaderSettingsModal from './reader/ReaderSettingsModal';
@@ -90,12 +92,25 @@ export default function MangaReader({
   // Live upstream chapter update detection & notification state
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [newChapterAlert, setNewChapterAlert] = useState(null);
+  const isMountedRef = useRef(true);
+  const updateCheckSeqRef = useRef(0);
+  const chapterLoadSeqRef = useRef(0);
 
-  const checkForNewChapters = useCallback(async (isManual = false) => {
-    if (!mangaId) return;
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const checkForNewChapters = useCallback(async (_isManual = false) => {
+    if (!mangaId || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+    const reqSeq = ++updateCheckSeqRef.current;
+    const targetMangaId = mangaId;
     setIsCheckingUpdates(true);
     try {
-      const freshList = await fetchMangaChapters(mangaId, 'asc', true);
+      const freshList = await fetchMangaChapters(targetMangaId, 'asc', true);
+      if (!isMountedRef.current || reqSeq !== updateCheckSeqRef.current) return;
       if (freshList && freshList.length > 0) {
         setAllChapters((prev) => {
           const existingIds = new Set(prev.map((c) => String(c.id)));
@@ -126,7 +141,9 @@ export default function MangaReader({
     } catch (err) {
       console.warn('Live chapter update check failed:', err);
     } finally {
-      setIsCheckingUpdates(false);
+      if (isMountedRef.current && reqSeq === updateCheckSeqRef.current) {
+        setIsCheckingUpdates(false);
+      }
     }
   }, [mangaId]);
 
@@ -149,6 +166,10 @@ export default function MangaReader({
 
   // Bookmarking integration
   const [bookmarked, setBookmarked] = useState(() => mangaId ? isBookmarked(mangaId) : false);
+
+  useEffect(() => {
+    setBookmarked(mangaId ? isBookmarked(mangaId) : false);
+  }, [mangaId]);
 
   const toggleBookmark = (e) => {
     e?.stopPropagation?.();
@@ -177,6 +198,9 @@ export default function MangaReader({
   const [batteryLevel, setBatteryLevel] = useState(null);
 
   useEffect(() => {
+    let active = true;
+    let batteryObj = null;
+    let updateBat = null;
     const timer = setInterval(() => {
       const d = new Date();
       setClockTime(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
@@ -184,13 +208,25 @@ export default function MangaReader({
 
     if (typeof navigator !== 'undefined' && 'getBattery' in navigator) {
       navigator.getBattery().then((battery) => {
-        const updateBat = () => setBatteryLevel(Math.round(battery.level * 100));
+        if (!active || !battery) return;
+        batteryObj = battery;
+        updateBat = () => {
+          if (active) setBatteryLevel(Math.round(battery.level * 100));
+        };
         updateBat();
         battery.addEventListener('levelchange', updateBat);
       }).catch(() => {});
     }
 
-    return () => clearInterval(timer);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (batteryObj && updateBat) {
+        try {
+          batteryObj.removeEventListener('levelchange', updateBat);
+        } catch {}
+      }
+    };
   }, []);
 
   // Settings
@@ -470,6 +506,8 @@ export default function MangaReader({
       isMounted = false;
       if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
       if (autoScrollRef.current) cancelAnimationFrame(autoScrollRef.current);
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+      revokeChapterObjectUrls(chapterId);
     };
   }, [chapterId, chapterNumber, mangaId, coverUrl, mangaEnglishTitle, mangaTitle]);
 
@@ -612,6 +650,8 @@ export default function MangaReader({
       return;
     }
 
+    const reqSeq = ++chapterLoadSeqRef.current;
+    (loadedChaptersRef.current || []).forEach((ch) => revokeChapterObjectUrls(ch?.id));
     currentHandledChapterIdRef.current = targetChapterId;
     setInitialLoading(true);
     setInitialError(null);
@@ -632,6 +672,7 @@ export default function MangaReader({
 
     fetchChapterPages(targetChapterId, mangaId, targetChapterNumber, mangaTitle)
       .then((data) => {
+        if (!isMountedRef.current || reqSeq !== chapterLoadSeqRef.current) return;
         if (data?.sourceUrl) {
           setChapterSourceUrl(data.sourceUrl);
         }
@@ -649,6 +690,7 @@ export default function MangaReader({
             id: targetChapterId,
             chapter: targetChapterNumber,
             title: chapMeta?.title || '',
+            sourceUrl: data.sourceUrl || newSourceUrl,
             pages: data.pages,
           },
         ]);
@@ -671,6 +713,7 @@ export default function MangaReader({
         }
       })
       .catch((err) => {
+        if (!isMountedRef.current || reqSeq !== chapterLoadSeqRef.current) return;
         console.error('Error jumping to chapter:', err);
         setInitialError('Failed to load chapter pages. Please try again.');
         setInitialLoading(false);
@@ -715,12 +758,13 @@ export default function MangaReader({
   }, [chapterId, isReloadingChapter, mangaId, mangaTitle, activeChapterNumber]);
 
   const openChapterInWebView = useCallback((targetUrl) => {
-    if (!targetUrl || typeof window === 'undefined') return;
+    const safeUrl = sanitizeSafeUrl(targetUrl, { allowHttp: true });
+    if (!safeUrl || typeof window === 'undefined') return;
     if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
-      window.AndroidBridge.openWebView(targetUrl, `${cleanTitle(mangaTitle || 'Chapter')} Ch. ${activeChapterNumber || chapterNumber}`);
+      window.AndroidBridge.openWebView(safeUrl, `${cleanTitle(mangaTitle || 'Chapter')} Ch. ${activeChapterNumber || chapterNumber}`);
       return;
     }
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
   }, [mangaTitle, activeChapterNumber, chapterNumber]);
 
   useEffect(() => {
@@ -897,10 +941,12 @@ export default function MangaReader({
 
   // Single Page Next / Prev helpers
   const handleSinglePageNext = useCallback(() => {
-    const currentChapter = loadedChapters[0];
+    const currentChapter =
+      loadedChapters.find((c) => String(c.id) === String(activeChapterId)) || loadedChapters[0];
     const totalPages = currentChapter?.pages?.length || 1;
-    if (singlePageNum < totalPages) {
-      const nextP = singlePageNum + 1;
+    const step = settings.readingMode === 'spread' ? 2 : 1;
+    if (singlePageNum + step <= totalPages) {
+      const nextP = singlePageNum + step;
       setSinglePageNum(nextP);
       setActivePageNumber(nextP);
       recordReadingProgress({
@@ -916,11 +962,12 @@ export default function MangaReader({
     } else if (nextChapter) {
       jumpToChapter(nextChapter.id, nextChapter.chapter);
     }
-  }, [loadedChapters, singlePageNum, nextChapter, mangaId, mangaTitle, mangaEnglishTitle, coverUrl, activeChapterId, activeChapterNumber, jumpToChapter]);
+  }, [settings.readingMode, loadedChapters, singlePageNum, nextChapter, mangaId, mangaTitle, mangaEnglishTitle, coverUrl, activeChapterId, activeChapterNumber, jumpToChapter]);
 
   const handleSinglePagePrev = useCallback(() => {
+    const step = settings.readingMode === 'spread' ? 2 : 1;
     if (singlePageNum > 1) {
-      const prevP = singlePageNum - 1;
+      const prevP = Math.max(1, singlePageNum - step);
       setSinglePageNum(prevP);
       setActivePageNumber(prevP);
       recordReadingProgress({
@@ -936,7 +983,7 @@ export default function MangaReader({
     } else if (prevChapter) {
       jumpToChapter(prevChapter.id, prevChapter.chapter);
     }
-  }, [singlePageNum, prevChapter, mangaId, mangaTitle, mangaEnglishTitle, coverUrl, activeChapterId, activeChapterNumber, activeTotalPages, jumpToChapter]);
+  }, [settings.readingMode, singlePageNum, prevChapter, mangaId, mangaTitle, mangaEnglishTitle, coverUrl, activeChapterId, activeChapterNumber, activeTotalPages, jumpToChapter]);
 
   // Jump directly to a specific page
   const scrollToPage = useCallback((pageNum) => {
@@ -1287,6 +1334,7 @@ export default function MangaReader({
               {(settings.readingMode === 'single' || settings.readingMode === 'spread') && (
                 <SinglePageView
                   loadedChapters={loadedChapters}
+                  activeChapterId={activeChapterId}
                   singlePageNum={singlePageNum}
                   setSinglePageNum={setSinglePageNum}
                   setActivePageNumber={setActivePageNumber}
@@ -1296,9 +1344,6 @@ export default function MangaReader({
                   prevChapter={prevChapter}
                   nextChapter={nextChapter}
                   settings={settings}
-                  checkForNewChapters={checkForNewChapters}
-                  isCheckingUpdates={isCheckingUpdates}
-                  newChapterAlert={newChapterAlert}
                 />
               )}
             </>

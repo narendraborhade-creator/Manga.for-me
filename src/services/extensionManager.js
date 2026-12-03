@@ -14,6 +14,8 @@ import {
   getFallbackCover
 } from './mangaApi.js';
 import { getNsfwSourceUrls, parseNsfwListingHtml } from '../../server/nsfwParsers.js';
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
+import { idbKvGet, idbKvSet, idbKvDelete } from './downloadManager.js';
 
 const STORAGE_KEYS = {
   REPOSITORIES: 'mihon_repositories_v1',
@@ -511,7 +513,8 @@ export function getRepositories() {
  */
 export async function addRepository(repoUrl, customName = '') {
   if (!repoUrl || !repoUrl.trim()) throw new Error('Repository URL is required');
-  const cleanUrl = repoUrl.trim();
+  const cleanUrl = sanitizeSafeUrl(repoUrl.trim(), { allowHttp: true });
+  if (!cleanUrl) throw new Error('Repository URL must be a valid https:// or http:// URL');
   const repos = getRepositories();
 
   if (repos.some(r => r.url.toLowerCase() === cleanUrl.toLowerCase())) {
@@ -519,9 +522,11 @@ export async function addRepository(repoUrl, customName = '') {
   }
 
   // Validate and fetch manifest
+  let hostFallback = 'Custom Extension Repo';
+  try { hostFallback = new URL(cleanUrl).pathname.split('/').filter(Boolean)[0] || hostFallback; } catch {}
   const newRepo = {
     id: `repo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-    name: customName?.trim() || cleanUrl.split('/')[4] || 'Custom Extension Repo',
+    name: customName?.trim() || hostFallback,
     url: cleanUrl,
     fallbackUrl: cleanUrl.includes('raw.githubusercontent.com')
       ? cleanUrl.replace('https://raw.githubusercontent.com/', 'https://cdn.jsdelivr.net/gh/').replace('/repo/', '@repo/')
@@ -550,37 +555,41 @@ export function removeRepository(repoId) {
   const repos = getRepositories();
   const updated = repos.filter(r => r.id !== repoId);
   setStorageJSON(STORAGE_KEYS.REPOSITORIES, updated);
+  const cacheKey = `${STORAGE_KEYS.CACHE_PREFIX}${repoId}`;
   try {
-    localStorage.removeItem(`${STORAGE_KEYS.CACHE_PREFIX}${repoId}`);
+    localStorage.removeItem(cacheKey);
   } catch {}
+  idbKvDelete(cacheKey).catch(() => {});
   notifyExtensionUpdate('repo_removed', { repoId });
   return updated;
 }
 
 /**
- * Fetch and parse a repository index (JSON or proxy)
+ * Fetch and parse a repository index (JSON or proxy).
+ * Caches normalized extensions in IndexedDB KV (avoiding 5MB localStorage quota exhaustion).
  */
 export async function fetchRepositoryIndex(repo) {
   const cacheKey = `${STORAGE_KEYS.CACHE_PREFIX}${repo.id}`;
-  
+  const validRepoUrl = sanitizeSafeUrl(repo.url, { allowHttp: true });
+  const validFallbackUrl = sanitizeSafeUrl(repo.fallbackUrl, { allowHttp: true });
+
   // Try endpoints in order: direct repo.url, fallbackUrl, or backend proxy
   const endpoints = [
-    repo.url,
-    repo.fallbackUrl,
-    `/api/extensions/repo?url=${encodeURIComponent(repo.url)}`
+    validRepoUrl,
+    validFallbackUrl,
+    validRepoUrl ? `/api/extensions/repo?url=${encodeURIComponent(validRepoUrl)}` : null
   ].filter(Boolean);
 
   let lastError = null;
 
   for (const endpoint of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000); // 12s timeout
       const res = await fetch(endpoint, {
         headers: { 'Accept': 'application/json' },
         signal: controller.signal
       });
-      clearTimeout(timer);
 
       if (!res.ok) continue;
 
@@ -590,25 +599,32 @@ export async function fetchRepositoryIndex(repo) {
         : (data.extensionList?.extensions || data.extensions || []);
 
       if (Array.isArray(rawList) && rawList.length > 0) {
-        const repoBaseUrl = String(endpoint || repo.url || '').replace(/\/[^/]+$/, '');
+        const repoBaseUrl = String(endpoint || validRepoUrl || '').replace(/\/[^/]+$/, '');
         const normalized = rawList.map(ext => normalizeExtension(ext, repo.id, repoBaseUrl));
-        // Cache normalized extensions
-        setStorageJSON(cacheKey, {
+        // Store large catalog in IndexedDB instead of crowding 5MB localStorage
+        await idbKvSet(cacheKey, {
           timestamp: Date.now(),
           count: normalized.length,
           extensions: normalized
         });
+        try { localStorage.removeItem(cacheKey); } catch {}
         return normalized;
       }
     } catch (err) {
       lastError = err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  // Check cached copy if network failed
-  const cached = getStorageJSON(cacheKey, null);
-  if (cached && Array.isArray(cached.extensions)) {
-    return cached.extensions;
+  // Check IndexedDB cache first, then legacy localStorage fallback
+  const idbCached = await idbKvGet(cacheKey);
+  if (idbCached && Array.isArray(idbCached.extensions)) {
+    return idbCached.extensions;
+  }
+  const legacyCached = getStorageJSON(cacheKey, null);
+  if (legacyCached && Array.isArray(legacyCached.extensions)) {
+    return legacyCached.extensions;
   }
 
   // Fallback to pre-installed catalog if it was the Keiyoushi repo
@@ -647,10 +663,13 @@ function normalizeExtension(raw, repoId, repoBaseUrl = '') {
   );
   const apkUrl = sanitizeHttpUrl(rawApk);
   const jarUrl = sanitizeHttpUrl(raw.resources?.jarUrl || raw.jarUrl || null);
-  const iconUrl = raw.resources?.iconUrl || raw.icon || raw.iconUrl ||
-    (repoBaseUrl && raw.pkg
-      ? `${repoBaseUrl}/icon/${pkg}.png`
-      : `https://cdn.jsdelivr.net/gh/keiyoushi/extensions-source@main/src/${raw.lang || 'all'}/${pkg.split('.').pop()}/res/mipmap-xhdpi/ic_launcher.png`);
+  const iconUrl = sanitizeSafeUrl(
+    raw.resources?.iconUrl || raw.icon || raw.iconUrl ||
+      (repoBaseUrl && raw.pkg
+        ? `${repoBaseUrl}/icon/${pkg}.png`
+        : `https://cdn.jsdelivr.net/gh/keiyoushi/extensions-source@main/src/${raw.lang || 'all'}/${pkg.split('.').pop()}/res/mipmap-xhdpi/ic_launcher.png`),
+    { allowHttp: true, allowSafeImageData: true }
+  ) || null;
 
   // Content rating: preserve NSFW, MIXED, and SAFE
   let contentWarning = 'CONTENT_WARNING_SAFE';
@@ -677,7 +696,7 @@ function normalizeExtension(raw, repoId, repoBaseUrl = '') {
     id: String(s.id || s.name?.toLowerCase().replace(/[^a-z0-9]/g, '') || name.toLowerCase().replace(/[^a-z0-9]/g, '')),
     name: s.name || name,
     language: s.lang || s.language || raw.lang || 'all',
-    homeUrl: s.baseUrl || s.homeUrl || '',
+    homeUrl: sanitizeSafeUrl(s.baseUrl || s.homeUrl || '', { allowHttp: true }) || '',
     isNsfw: contentWarning === 'CONTENT_WARNING_NSFW' || s.nsfw === 1 || s.nsfw === true || s.isNsfw === true
   }));
 
@@ -718,16 +737,26 @@ function hydrateExtensionShape(ext) {
         language: ext.lang || 'all',
         homeUrl: ext.baseUrl || ext.homeUrl || ''
       }]
-  ).map(s => ({
-    ...s,
-    id: String(s.id || s.name?.toLowerCase().replace(/[^a-z0-9]/g, '') || ''),
-    name: s.name || ext.name || 'Unnamed Source',
-    language: s.language || s.lang || ext.lang || 'all',
-    homeUrl: s.homeUrl || s.baseUrl || '',
-    isNsfw: typeof s.isNsfw === 'boolean'
-      ? s.isNsfw
-      : (ext.contentWarning === 'CONTENT_WARNING_NSFW' || s.nsfw === 1 || s.nsfw === true)
-  }));
+  ).map(s => {
+    const cleanHome = sanitizeSafeUrl(s.homeUrl || s.baseUrl || '', { allowHttp: true }) || '';
+    const subName = s.name || ext.name || 'Unnamed Source';
+    const subId = String(s.id || subName.toLowerCase().replace(/[^a-z0-9]/g, '') || '');
+    const explicitSafe = ext.contentWarning === 'CONTENT_WARNING_SAFE' && s.isNsfw !== true && s.nsfw !== 1;
+    const isNsfw = explicitSafe
+      ? false
+      : (typeof s.isNsfw === 'boolean'
+          ? s.isNsfw
+          : (ext.contentWarning === 'CONTENT_WARNING_NSFW' || s.nsfw === 1 || s.nsfw === true ||
+              (ext.contentWarning === 'CONTENT_WARNING_MIXED' && (isNsfwSource(subName) || isNsfwSource(cleanHome)))));
+    return {
+      ...s,
+      id: subId,
+      name: subName,
+      language: s.language || s.lang || ext.lang || 'all',
+      homeUrl: cleanHome,
+      isNsfw,
+    };
+  });
 
   return {
     ...ext,
@@ -1489,9 +1518,23 @@ async function fetchWeebCentralSourceManga(mode = 'popular', query = '') {
   return getFallbackSourceManga('weebcentral', query, mode);
 }
 
-function isNsfwSource(sourceIdOrName) {
-  const s = String(sourceIdOrName || '').toLowerCase();
-  return /(?:manga18|manhwa18|18fx|18\+|nsfw|doujin|hentai|erocool|asmhentai|hentaifox|imhentai|hentairead|hiperdex|toonily|manytoon|allporncomic|ehentai|e-hentai|nhentai|adult|erotica|porn|smut)/i.test(s);
+export function isNsfwSource(sourceIdOrName) {
+  if (!sourceIdOrName) return false;
+  if (typeof sourceIdOrName === 'object') {
+    if (
+      sourceIdOrName.nsfw === true ||
+      sourceIdOrName.isNsfw === true ||
+      sourceIdOrName.contentWarning === 'CONTENT_WARNING_NSFW'
+    ) {
+      return true;
+    }
+    const parts = [sourceIdOrName.id, sourceIdOrName.name, sourceIdOrName.homeUrl, sourceIdOrName.baseUrl]
+      .filter(Boolean)
+      .join(' ');
+    return isNsfwSource(parts);
+  }
+  const s = String(sourceIdOrName).toLowerCase();
+  return /\b(?:manga18\w*|manhwa18\w*|18fx|nsfw|doujin(?:shi)?|hentai\w*|erocool|asmhentai|hentaifox|imhentai|hentairead|hiperdex|toonily|manytoon|allporncomic|e-?hentai|nhentai\w*|adult|erotica|porn\w*|smut)\b|(?:^|[^0-9])18\+/i.test(s);
 }
 
 function makeExtMangaId(homeUrl, mangaUrl) {
@@ -1545,11 +1588,12 @@ function adaptMangaToSource(manga, sourceId, sourceMeta = null) {
     else if (sId.includes('thunder')) srcName = 'Thunder Scans';
     else if (sId.includes('webtoon')) srcName = 'Webtoons';
     else if (sId.includes('mangapill')) srcName = 'MangaPill';
-    else if (sId.includes('18') || sId.includes('doujin')) srcName = String(sourceId).toUpperCase();
+    else if (isNsfwSource(sId) || sId.includes('doujin')) srcName = String(sourceId).toUpperCase();
     else if (sourceId) srcName = String(sourceId).charAt(0).toUpperCase() + String(sourceId).slice(1);
   }
 
-  const isNsfw = Boolean(
+  const explicitSafe = sourceMeta?.contentWarning === 'CONTENT_WARNING_SAFE' && sourceMeta?.isNsfw !== true && !manga.isNsfw;
+  const isNsfw = explicitSafe ? false : Boolean(
     sourceMeta?.isNsfw ||
     sourceMeta?.contentWarning === 'CONTENT_WARNING_NSFW' ||
     isNsfwSource(sId) ||
@@ -1977,13 +2021,14 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
   const metaHome = String(sourceMeta?.homeUrl || sourceMeta?.baseUrl || '').toLowerCase();
   const q = String(query || '').trim();
 
-  const metaHomeUrl = String(sourceMeta?.homeUrl || sourceMeta?.baseUrl || '').trim();
+  const metaHomeUrl = sanitizeSafeUrl(String(sourceMeta?.homeUrl || sourceMeta?.baseUrl || '').trim(), { allowHttp: true }) || '';
+  const metaHomeHost = (() => { try { return metaHomeUrl ? new URL(metaHomeUrl).hostname.replace(/^www\./, '').toLowerCase() : ''; } catch { return ''; } })();
   const homeParam = metaHomeUrl ? `&homeUrl=${encodeURIComponent(metaHomeUrl)}` : '';
   const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
 
-  // 1. NHentai API / HTML client handler
-  if ((id.includes('nhentai') || metaName.includes('nhentai') || metaHome.includes('nhentai.net')) &&
-      !id.includes('asm') && !id.includes('imhentai')) {
+  // 1. NHentai API / HTML client handler (strict host/id matching so unrelated "*hentai" sites aren't hijacked)
+  if ((id === 'nhentai' || id.includes('nhentai') || metaHomeHost === 'nhentai.net' || metaHomeHost === 'nhentai.to' || metaHomeHost === 'nhentai.xxx') &&
+      !id.includes('asm') && !id.includes('imhentai') && !metaHomeHost.includes('asmhentai') && !metaHomeHost.includes('imhentai')) {
     return await fetchNHentaiSourceManga(mode, q, sourceMeta);
   }
 
@@ -1993,26 +2038,25 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
   }
 
   // 2. MangaDex (18+), Toonily & Manga18fx
-  if (id === 'mangadex_nsfw' || metaName === 'mangadex (18+)') {
+  if (id === 'mangadex_nsfw' || id === 'mangadex-nsfw' || metaName === 'mangadex (18+)') {
     return await fetchMangaDexSourceManga(mode, q, true, true);
   }
-  if (id === 'toonily' || id.includes('toonily') || metaHome.includes('toonily.com')) {
+  if (id === 'toonily' || metaHomeHost === 'toonily.com' || metaHomeHost.endsWith('.toonily.com')) {
     return await fetchToonilySourceManga(mode, q);
   }
-  if (id.includes('manga18') || id === 'manga18fx' || metaHome.includes('manga18fx')) {
+  if (id === 'manga18fx' || metaHomeHost.includes('manga18fx.com')) {
     return await fetchManga18fxSourceManga(mode, q);
   }
 
-  const combinedText = `${id} ${metaName} ${metaHome}`;
   const matchedServerId =
-    (combinedText.includes('katana') || id === 'kat' || metaHome.includes('mangakatana')) ? 'kat' :
-    (combinedText.includes('weebcentral') || id === 'wc' || metaHome.includes('weebcentral')) ? 'wc' :
-    (combinedText.includes('mangadex') || id === 'md' || id.includes('dex') || metaHome.includes('mangadex')) ? 'md' :
-    (combinedText.includes('asura') || metaHome.includes('asura')) ? 'asura' :
-    (combinedText.includes('flame') || metaHome.includes('flame')) ? 'flame' :
-    (combinedText.includes('thunder') || metaHome.includes('thunder')) ? 'thunder' :
-    (combinedText.includes('kakalot') || id === 'mk' || metaHome.includes('kakamanga') || metaHome.includes('mangakakalot') || metaHome.includes('manganato')) ? 'mk' :
-    (combinedText.includes('webtoon') || metaHome.includes('webtoons.com')) ? 'webtoon' :
+    (id === 'kat' || id === 'mangakatana' || metaHomeHost.includes('mangakatana.')) ? 'kat' :
+    (id === 'wc' || id === 'weebcentral' || metaHomeHost.includes('weebcentral.')) ? 'wc' :
+    (id === 'md' || id === 'mangadex' || metaHomeHost.includes('mangadex.')) ? 'md' :
+    (id === 'asura' || id.includes('asura') || metaHomeHost.includes('asura')) ? 'asura' :
+    (id === 'flame' || id.includes('flame') || metaHomeHost.includes('flamecomics')) ? 'flame' :
+    (id === 'thunder' || id.includes('thunder') || metaHomeHost.includes('thunderscans')) ? 'thunder' :
+    (id === 'mk' || id === 'kakalot' || id === 'mangakakalot' || metaHomeHost.includes('kakamanga') || metaHomeHost.includes('mangakakalot') || metaHomeHost.includes('manganato')) ? 'mk' :
+    (id === 'webtoon' || id === 'webtoons' || metaHomeHost === 'webtoons.com' || metaHomeHost.endsWith('.webtoons.com')) ? 'webtoon' :
     null;
 
   if (matchedServerId) {
@@ -2032,14 +2076,15 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
     return await fetchWeebCentralSourceManga(mode, q);
   }
 
-  const isNsfw = Boolean(
-    sourceMeta?.isNsfw ||
-    sourceMeta?.contentWarning === 'CONTENT_WARNING_NSFW' ||
-    id.includes('doujin') ||
-    isNsfwSource(id) ||
-    isNsfwSource(metaName) ||
-    isNsfwSource(metaHome)
-  );
+  const isNsfw = sourceMeta?.contentWarning === 'CONTENT_WARNING_SAFE'
+    ? Boolean(sourceMeta?.isNsfw)
+    : Boolean(
+        sourceMeta?.isNsfw ||
+        sourceMeta?.contentWarning === 'CONTENT_WARNING_NSFW' ||
+        isNsfwSource(id) ||
+        isNsfwSource(metaName) ||
+        isNsfwSource(metaHome)
+      );
 
   // On Android APK with WebView CookieJar + OkHttp bridge, try direct native client fetch first so WebView-solved Cloudflare cookies apply!
   let clientResult = null;
@@ -2126,7 +2171,9 @@ function getInstalledNsfwSubSources(maxCount = 0) {
 
   for (const sub of flat) {
     const isMixed = sub.contentWarning === 'CONTENT_WARNING_MIXED';
-    const isSafeSubOfMixed = isMixed && String(sub.id || '').toLowerCase() === 'mangadex';
+    const subIdLower = String(sub.id || '').toLowerCase();
+    const subNameLower = String(sub.name || '').toLowerCase();
+    const isSafeSubOfMixed = isMixed && (sub.isNsfw === false || subIdLower === 'mangadex' || (subNameLower === 'mangadex' && !subIdLower.includes('nsfw')));
     const isSubNsfw = !isSafeSubOfMixed && Boolean(
       sub.isNsfw ||
       sub.contentWarning === 'CONTENT_WARNING_NSFW' ||
@@ -2224,15 +2271,19 @@ export function getAllNsfwSources(availableCatalog = [], installedList = null) {
     if (!rawExt) continue;
     const ext = hydrateExtensionShape(rawExt);
     const isExtInstalled = installedPkgs.has(ext.pkg);
-    const extIsNsfw = ext.contentWarning === 'CONTENT_WARNING_NSFW' || ext.contentWarning === 'CONTENT_WARNING_MIXED' || isNsfwSource(ext.name);
+    const extIsNsfw = ext.contentWarning === 'CONTENT_WARNING_NSFW' || isNsfwSource(ext.name);
     for (const src of (ext.sources || [])) {
-      const subNsfw = Boolean(
+      const subIdLower = String(src.id || '').toLowerCase();
+      const subNameLower = String(src.name || '').toLowerCase();
+      const isSafeMixedSub = ext.contentWarning === 'CONTENT_WARNING_MIXED' &&
+        (src.isNsfw === false || subIdLower === 'mangadex' || (subNameLower === 'mangadex' && !subIdLower.includes('nsfw')));
+      const subNsfw = !isSafeMixedSub && Boolean(
         src.isNsfw ||
         ext.contentWarning === 'CONTENT_WARNING_NSFW' ||
         isNsfwSource(src.id) ||
         isNsfwSource(src.name) ||
         isNsfwSource(src.homeUrl) ||
-        (extIsNsfw && src.id !== 'mangadex')
+        extIsNsfw
       );
       if (subNsfw) {
         pushUnique(src, isExtInstalled, ext);
@@ -2302,7 +2353,7 @@ export async function searchAllInstalledSources(query, onSourceResult = null) {
  */
 export async function searchNsfwSources(query, onSourceResult = null, options = {}) {
   const q = String(query || '').trim();
-  if (!q) return [];
+  if (!q || (!options?.force && !isNsfwAllowed())) return [];
   const allResults = [];
   const seenKeys = new Set();
 
@@ -2392,6 +2443,7 @@ export async function searchNsfwSources(query, onSourceResult = null, options = 
 }
 
 async function fetchNsfwFeed(mode = 'popular', onBatch = null) {
+  if (!isNsfwAllowed()) return [];
   const allResults = [];
   const seenKeys = new Set();
 

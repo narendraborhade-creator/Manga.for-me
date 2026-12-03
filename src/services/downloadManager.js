@@ -5,28 +5,41 @@
  */
 
 const DB_NAME = 'kuroneko_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'chapters';
+const KV_STORE_NAME = 'kv';
 const INDEX_STORAGE_KEY = 'kuroneko_downloaded_chapters_v1';
 
-// In-memory cache of created Blob Object URLs so repeated reads don't leak duplicates
+// In-memory cache of created Blob Object URLs + memory fallback index if localStorage quota fills
 const objectUrlCache = new Map();
+let memoryDownloadIndex = null;
 
 function readDownloadIndex() {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
+    if (typeof window === 'undefined' || !window.localStorage) return memoryDownloadIndex || {};
     const raw = window.localStorage.getItem(INDEX_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return memoryDownloadIndex || {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (parsed && typeof parsed === 'object') {
+      memoryDownloadIndex = parsed;
+      return parsed;
+    }
+    return memoryDownloadIndex || {};
   } catch {
-    return {};
+    return memoryDownloadIndex || {};
   }
 }
 
 function writeDownloadIndex(index) {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  window.localStorage.setItem(INDEX_STORAGE_KEY, JSON.stringify(index));
+  memoryDownloadIndex = index;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(INDEX_STORAGE_KEY, JSON.stringify(index));
+    } catch {
+      // Fall back silently to IndexedDB KV mirror so offline downloads are never lost to 5MB localStorage limits
+    }
+  }
+  idbKvSet(INDEX_STORAGE_KEY, index).catch(() => {});
 }
 
 function dispatchDownloadsUpdated() {
@@ -37,7 +50,7 @@ function dispatchDownloadsUpdated() {
   } catch {}
 }
 
-function revokeChapterObjectUrls(chapterId) {
+export function revokeChapterObjectUrls(chapterId) {
   const prefix = `${String(chapterId || '')}::`;
   for (const [key, objUrl] of objectUrlCache.entries()) {
     if (key.startsWith(prefix)) {
@@ -48,6 +61,17 @@ function revokeChapterObjectUrls(chapterId) {
       } catch {}
       objectUrlCache.delete(key);
     }
+  }
+}
+
+export function revokeAllOfflineObjectUrls() {
+  for (const [key, objUrl] of objectUrlCache.entries()) {
+    try {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(objUrl);
+      }
+    } catch {}
+    objectUrlCache.delete(key);
   }
 }
 
@@ -63,10 +87,62 @@ function openOfflineDb() {
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'chapterId' });
       }
+      if (!db.objectStoreNames.contains(KV_STORE_NAME)) {
+        db.createObjectStore(KV_STORE_NAME, { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Failed to open offline database'));
+    req.onblocked = () => reject(new Error('Offline database is blocked by another tab or operation'));
   });
+}
+
+export async function idbKvGet(key) {
+  try {
+    const db = await openOfflineDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readonly');
+      const store = tx.objectStore(KV_STORE_NAME);
+      const req = store.get(String(key));
+      req.onsuccess = () => { db.close(); resolve(req.result?.value ?? null); };
+      req.onerror = () => { db.close(); reject(req.error || new Error('IDB KV get failed')); };
+      tx.onabort = () => { db.close(); reject(tx.error || new Error('IDB KV get aborted')); };
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function idbKvSet(key, value) {
+  try {
+    const db = await openOfflineDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readwrite');
+      tx.objectStore(KV_STORE_NAME).put({ key: String(key), value });
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error || new Error('IDB KV put failed')); };
+      tx.onabort = () => { db.close(); reject(tx.error || new Error('IDB KV put aborted')); };
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function idbKvDelete(key) {
+  try {
+    const db = await openOfflineDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readwrite');
+      tx.objectStore(KV_STORE_NAME).delete(String(key));
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error || new Error('IDB KV delete failed')); };
+      tx.onabort = () => { db.close(); reject(tx.error || new Error('IDB KV delete aborted')); };
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function idbPutChapter(record) {
@@ -96,14 +172,23 @@ async function idbGetChapter(chapterId) {
     const tx = db.transaction(STORE_NAME, 'readonly');
     const store = tx.objectStore(STORE_NAME);
     const req = store.get(chapterId);
-    req.onsuccess = () => {
+    let settled = false;
+    const finishOk = (val) => {
+      if (settled) return;
+      settled = true;
       db.close();
-      resolve(req.result || null);
+      resolve(val);
     };
-    req.onerror = () => {
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
       db.close();
-      reject(req.error || new Error('Failed to read offline chapter'));
+      reject(err);
     };
+    req.onsuccess = () => finishOk(req.result || null);
+    req.onerror = () => finishErr(req.error || new Error('Failed to read offline chapter'));
+    tx.onerror = () => finishErr(tx.error || new Error('Transaction failed reading offline chapter'));
+    tx.onabort = () => finishErr(tx.error || new Error('Transaction aborted reading offline chapter'));
   });
 }
 
@@ -246,12 +331,17 @@ export async function downloadChapterOffline(manga, chapter, onProgress = null) 
     let completed = 0;
 
     const workerCount = Math.min(3, total);
+    let abortedOnError = false;
     const workers = Array.from({ length: workerCount }, async () => {
-      while (nextIndex < total) {
+      while (nextIndex < total && !abortedOnError) {
         const currentIdx = nextIndex++;
         let fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint);
         if (!fetched) {
           fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint);
+        }
+        if (!fetched) {
+          abortedOnError = true;
+          break;
         }
         results[currentIdx] = fetched;
         completed += 1;
@@ -406,19 +496,46 @@ export function isChapterDownloaded(chapterId) {
 }
 
 /**
- * Synchronous lookup of downloaded chapter metadata keyed by chapterId for a manga.
+ * Synchronous lookup of downloaded chapter metadata across one or more manga IDs / aliases.
  */
-export function getDownloadedChaptersForManga(mangaId) {
-  const cleanMangaId = String(mangaId || '').trim();
-  if (!cleanMangaId) return {};
+export function getDownloadedChaptersForMangaByAliases(ids = []) {
+  const targets = new Set((Array.isArray(ids) ? ids : [ids]).map((s) => String(s || '').trim()).filter(Boolean));
+  if (targets.size === 0) return {};
   const index = readDownloadIndex();
   const map = {};
   for (const [chId, meta] of Object.entries(index)) {
-    if (meta && String(meta.mangaId) === cleanMangaId) {
+    if (meta && targets.has(String(meta.mangaId))) {
       map[chId] = meta;
     }
   }
   return map;
+}
+
+/**
+ * Hydrate offline index from IndexedDB KV store when localStorage is cleared or quota-limited.
+ */
+export async function syncDownloadIndexFromDb() {
+  try {
+    const stored = await idbKvGet(INDEX_STORAGE_KEY);
+    if (stored && typeof stored === 'object') {
+      const current = readDownloadIndex();
+      const merged = { ...stored, ...current };
+      memoryDownloadIndex = merged;
+      if (typeof window !== 'undefined' && window.localStorage) {
+        try { window.localStorage.setItem(INDEX_STORAGE_KEY, JSON.stringify(merged)); } catch {}
+      }
+      dispatchDownloadsUpdated();
+      return merged;
+    }
+  } catch {}
+  return readDownloadIndex();
+}
+
+/**
+ * Synchronous lookup of downloaded chapter metadata keyed by chapterId for a manga.
+ */
+export function getDownloadedChaptersForManga(mangaId) {
+  return getDownloadedChaptersForMangaByAliases([mangaId]);
 }
 
 /**
@@ -498,15 +615,52 @@ export async function deleteDownloadedManga(mangaId) {
     }
   }
 
-  for (const chId of toDelete) {
-    revokeChapterObjectUrls(chId);
-    await idbDeleteChapter(chId);
-    delete index[chId];
+  try {
+    for (const chId of toDelete) {
+      revokeChapterObjectUrls(chId);
+      await idbDeleteChapter(chId);
+      delete index[chId];
+    }
+  } finally {
+    writeDownloadIndex(index);
+    dispatchDownloadsUpdated();
+  }
+  return true;
+}
+
+/**
+ * Save plain text / JSON backups portably on Android WebView (via native AndroidBridge) and web browsers.
+ */
+export function saveTextFilePortable(filename, content, mimeType = 'application/json') {
+  const safeName = (String(filename || 'backup.json').trim().replace(/[\\/:*?"<>|]/g, '_')) || 'backup.json';
+  const text = typeof content === 'string' ? content : JSON.stringify(content ?? {});
+
+  if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.saveTextFile === 'function') {
+    try {
+      const saved = window.AndroidBridge.saveTextFile(safeName, mimeType, text);
+      if (saved !== false) return true;
+    } catch {}
   }
 
-  writeDownloadIndex(index);
-  dispatchDownloadsUpdated();
-  return true;
+  if (typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+    try {
+      const blob = new Blob([text], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = safeName;
+      a.rel = 'noopener noreferrer';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch {}
+      }, 1500);
+      return true;
+    } catch {}
+  }
+  return false;
 }
 
 function validateDownloadUrl(rawUrl, allowBlob = false) {

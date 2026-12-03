@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import logoImg from '../assets/logo.png';
 import { 
   Settings, 
@@ -10,40 +10,30 @@ import {
   Check, 
   ExternalLink, 
   Sliders, 
-  ShieldCheck, 
   ShieldAlert,
-  Sparkles, 
-  Palette, 
-  Smartphone, 
   Globe, 
   HardDrive, 
-  HelpCircle,
-  Link,
   Copy,
-  Folder,
-  Radio,
-  BookOpen
+  Folder
 } from 'lucide-react';
 import { 
   getCategories, 
-  saveCategories, 
   deleteCategory, 
   addCategory,
   exportData, 
-  importData,
   encodeDataForUrl,
   getReaderSettings, 
   saveReaderSettings,
   getMihonTracking,
-  saveMihonTracking,
-  clearHistory
+  saveMihonTracking
 } from '../services/storage';
 import { isNsfwAllowed, setNsfwAllowed } from '../services/extensionManager';
+import { saveTextFilePortable } from '../services/downloadManager';
 
 export default function MoreView({
   onOpenBackup,
   onGoToSources,
-  onGoToBrowse,
+  onGoToBrowse: _onGoToBrowse,
   onOpenNsfwSection
 }) {
   const [categories, setCategories] = useState(() => getCategories());
@@ -55,12 +45,18 @@ export default function MoreView({
   const [toastMsg, setToastMsg] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
   const [nsfwEnabled, setNsfwEnabled] = useState(() => isNsfwAllowed());
+  const toastTimerRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   useEffect(() => {
     const syncNsfw = () => setNsfwEnabled(isNsfwAllowed());
     if (typeof window === 'undefined') return undefined;
     window.addEventListener('mihon:extension_update', syncNsfw);
-    return () => window.removeEventListener('mihon:extension_update', syncNsfw);
+    return () => {
+      window.removeEventListener('mihon:extension_update', syncNsfw);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
   }, []);
 
   const handleToggleNsfw = () => {
@@ -72,13 +68,19 @@ export default function MoreView({
 
   const showToast = (msg) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 2500);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 2500);
   };
 
   const handleAddCat = (e) => {
     e.preventDefault();
-    if (!newCatInput.trim()) return;
-    const updated = addCategory(newCatInput.trim());
+    const cleaned = newCatInput.trim();
+    if (!cleaned) return;
+    if (cleaned.toLowerCase() === 'downloads') {
+      showToast('"Downloads" is reserved for offline storage');
+      return;
+    }
+    const updated = addCategory(cleaned);
     setCategories(updated);
     setNewCatInput('');
     showToast('Category created');
@@ -120,17 +122,8 @@ export default function MoreView({
 
   const handleDownloadBackup = () => {
     const jsonStr = exportData();
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `mihon_backup_${new Date().toISOString().slice(0, 10)}.json`;
-    a.rel = 'noopener noreferrer';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast('Backup JSON downloaded');
+    const ok = saveTextFilePortable(`mihon_backup_${new Date().toISOString().slice(0, 10)}.json`, jsonStr, 'application/json');
+    showToast(ok ? 'Backup JSON saved' : 'Could not export backup file');
   };
 
   const handleCopySyncLink = () => {
@@ -142,7 +135,8 @@ export default function MoreView({
       navigator.clipboard.writeText(url)
         .then(() => {
           setCopiedLink(true);
-          setTimeout(() => setCopiedLink(false), 2000);
+          if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
           showToast('1-Click Sync URL copied to clipboard');
         })
         .catch(() => {

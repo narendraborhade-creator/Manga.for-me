@@ -12,13 +12,34 @@ import {
   TrendingUp,
   Loader2,
   SlidersHorizontal,
-  Filter,
   Layers,
   ShieldAlert
 } from 'lucide-react';
 import NotificationsDropdown from './NotificationsDropdown';
 import { searchManga, getFallbackCover, getReliableCoverUrl } from '../services/mangaApi';
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import logoImg from '../assets/logo.png';
+
+function SuggestionCoverImg({ manga }) {
+  const isNsfw = Boolean(manga?.isNsfw || manga?.contentWarning === 'CONTENT_WARNING_NSFW');
+  const safeRawCover = sanitizeSafeUrl(manga?.rawCoverUrl || '', { allowSafeImageData: true });
+  return (
+    <img
+      src={getReliableCoverUrl(manga.englishTitle || manga.title, manga.coverUrl, { isNsfw })}
+      alt={manga.title}
+      referrerPolicy="no-referrer"
+      className="w-8 h-11 rounded-lg object-cover bg-slate-950 flex-shrink-0 border border-white/10"
+      onError={(e) => {
+        const target = e.target;
+        if (safeRawCover && target.src !== safeRawCover && !safeRawCover.includes('nocover.jpg')) {
+          target.src = safeRawCover;
+        } else {
+          target.src = getFallbackCover(manga.title, manga.author);
+        }
+      }}
+    />
+  );
+}
 
 export default function Navbar({
   activeTab,
@@ -296,20 +317,7 @@ export default function Navbar({
                             onClick={() => handleSelectSuggestion(manga.id)}
                             className="flex items-center gap-2.5 p-2 rounded-xl hover:bg-white/5 cursor-pointer transition-all group"
                           >
-                            <img
-                              src={getReliableCoverUrl(manga.englishTitle || manga.title, manga.coverUrl)}
-                              alt={manga.title}
-                              referrerPolicy="no-referrer"
-                              className="w-8 h-11 rounded-lg object-cover bg-slate-950 flex-shrink-0 border border-white/10"
-                              onError={(e) => {
-                                const target = e.target;
-                                if (manga.rawCoverUrl && target.src !== manga.rawCoverUrl && !manga.rawCoverUrl.includes('nocover.jpg')) {
-                                  target.src = manga.rawCoverUrl;
-                                } else {
-                                  target.src = getFallbackCover(manga.title, manga.author);
-                                }
-                              }}
-                            />
+                            <SuggestionCoverImg manga={manga} />
                             <div className="min-w-0 flex-1">
                               <h4 className="text-xs font-bold text-white truncate group-hover:text-rose-400 transition-colors">
                                 {manga.englishTitle || manga.title}
@@ -574,20 +582,7 @@ export default function Navbar({
                         onClick={() => handleSelectSuggestion(manga.id)}
                         className="flex items-center gap-2.5 p-2 rounded-xl hover:bg-white/5 cursor-pointer transition-all"
                       >
-                        <img
-                          src={getReliableCoverUrl(manga.englishTitle || manga.title, manga.coverUrl)}
-                          alt={manga.title}
-                          referrerPolicy="no-referrer"
-                          className="w-8 h-11 rounded-lg object-cover bg-slate-950 flex-shrink-0 border border-white/10"
-                          onError={(e) => {
-                            const target = e.target;
-                            if (manga.rawCoverUrl && target.src !== manga.rawCoverUrl && !manga.rawCoverUrl.includes('nocover.jpg')) {
-                              target.src = manga.rawCoverUrl;
-                            } else {
-                              target.src = getFallbackCover(manga.title, manga.author);
-                            }
-                          }}
-                        />
+                        <SuggestionCoverImg manga={manga} />
                         <div className="min-w-0 flex-1">
                           <h4 className="text-xs font-bold text-white truncate">
                             {manga.englishTitle || manga.title}

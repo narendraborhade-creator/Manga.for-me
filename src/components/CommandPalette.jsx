@@ -7,13 +7,10 @@ import {
   Bell, 
   Layers, 
   SlidersHorizontal, 
-  Sparkles, 
   Dice5, 
   ArrowRight, 
-  Check, 
   X, 
   Loader2,
-  ExternalLink,
   Star
 } from 'lucide-react';
 import { searchManga, cleanTitle, getFallbackCover, getReliableCoverUrl } from '../services/mangaApi';

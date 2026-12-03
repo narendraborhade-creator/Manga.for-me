@@ -6,7 +6,6 @@ import {
   ExternalLink, 
   Search, 
   RefreshCw, 
-  Check, 
   CheckCircle2, 
   AlertTriangle, 
   Pin, 
@@ -14,12 +13,10 @@ import {
   Globe, 
   Layers, 
   Cpu, 
-  Filter, 
   Sparkles, 
   Flame, 
   Clock, 
   X, 
-  SlidersHorizontal,
   ChevronRight,
   ChevronDown,
   ShieldCheck,
@@ -49,12 +46,12 @@ import {
   fetchNsfwPopular,
   fetchNsfwLatest,
   getAllNsfwSources,
-  DEFAULT_REPOSITORIES,
   isNsfwAllowed,
   setNsfwAllowed
 } from '../services/extensionManager';
 import { triggerFileDownload } from '../services/downloadManager';
 import { getApiBaseUrl } from '../services/mangaApi';
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import MangaCard from './MangaCard';
 
 function extractDomain(url) {
@@ -68,7 +65,7 @@ function extractDomain(url) {
 
 export default function ExtensionsView({
   onSelectManga,
-  onOpenReader,
+  onOpenReader: _onOpenReader,
   initialSubTab = null,
   initialNsfwQuery = '',
   launchKey = 0
@@ -140,12 +137,13 @@ export default function ExtensionsView({
   }, [sourceQuery]);
 
   const openSourceWebView = useCallback((targetUrl, title = 'Source Browser') => {
-    if (!targetUrl || typeof window === 'undefined') return;
+    const safeUrl = sanitizeSafeUrl(targetUrl, { allowHttp: true });
+    if (!safeUrl || typeof window === 'undefined') return;
     if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
-      window.AndroidBridge.openWebView(targetUrl, title);
+      window.AndroidBridge.openWebView(safeUrl, title);
       return;
     }
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
   }, []);
 
   const nsfwSearchSeq = useRef(0);
@@ -161,13 +159,11 @@ export default function ExtensionsView({
   const handleExecuteNsfwSearch = useCallback(async (e, directQuery = null) => {
     if (e && e.preventDefault) e.preventDefault();
     const queryToUse = directQuery !== null ? String(directQuery) : nsfwQueryRef.current;
-    if (!queryToUse.trim()) return;
+    if (!queryToUse.trim() || !isNsfwAllowed()) return;
 
     const currentSeq = ++nsfwSearchSeq.current;
 
     setShowNsfw(true);
-    setNsfwAllowed(true);
-
     setSearchingNsfw(true);
     setNsfwSearchActive(true);
     setNsfwResults([]);
@@ -231,20 +227,19 @@ export default function ExtensionsView({
     }
   }, []);
 
-  // Sync external initialSubTab / initialNsfwQuery launch props
+  // Sync external initialSubTab / initialNsfwQuery launch props without silently overriding Safe Mode
   useEffect(() => {
     if (initialSubTab) {
       setActiveSubTab(initialSubTab);
-      if (initialSubTab === 'nsfw') {
-        setShowNsfw(true);
-        setNsfwAllowed(true);
-      }
     }
     if (initialNsfwQuery && initialNsfwQuery.trim()) {
       const q = initialNsfwQuery.trim();
       setActiveSubTab('nsfw');
       setNsfwQuery(q);
-      handleExecuteNsfwSearch(null, q);
+      if (isNsfwAllowed()) {
+        setShowNsfw(true);
+        handleExecuteNsfwSearch(null, q);
+      }
     }
   }, [initialSubTab, initialNsfwQuery, launchKey, handleExecuteNsfwSearch]);
 
@@ -313,7 +308,7 @@ export default function ExtensionsView({
   }, [refreshInstalled, refreshRepos]);
 
   // Load extension store catalog from connected repositories
-  const loadExtensionsCatalog = useCallback(async (forceRefresh = false) => {
+  const loadExtensionsCatalog = useCallback(async (_forceRefresh = false) => {
     const repos = getRepositories();
     if (repos.length === 0) return;
 
@@ -350,9 +345,9 @@ export default function ExtensionsView({
         if (!match) return inst;
         const nextApk = inst.apkUrl || match.apkUrl || null;
         const nextJar = inst.jarUrl || match.jarUrl || null;
-        const nextSources = (Array.isArray(match.sources) && match.sources.length > (inst.sources?.length || 0))
-          ? match.sources
-          : inst.sources;
+        // Preserve built-in string-slug sub-sources so MangaDex (Safe + 18+) / NSFW decks don't lose flags
+        const hasExistingSubSources = Array.isArray(inst.sources) && inst.sources.length > 0;
+        const nextSources = hasExistingSubSources ? inst.sources : (match.sources || []);
         if (nextApk !== inst.apkUrl || nextJar !== inst.jarUrl || nextSources !== inst.sources) {
           changed = true;
           return { ...inst, apkUrl: nextApk, jarUrl: nextJar, sources: nextSources };
@@ -492,9 +487,12 @@ export default function ExtensionsView({
   // Open Source Browser modal
   const handleOpenSourceBrowse = async (extension, mode = 'popular', targetSource = null, customQuery = '') => {
     const reqSeq = ++browseSeqRef.current;
+    const rawSubs = Array.isArray(extension.sources) ? extension.sources : [];
+    const safeSubs = showNsfw ? rawSubs : rawSubs.filter(s => !s?.isNsfw);
     const subSrc = targetSource
-      || extension.sources?.[0]
-      || { id: (extension.name || '').toLowerCase(), name: extension.name, language: extension.lang || 'all', homeUrl: '' };
+      || safeSubs[0]
+      || (showNsfw ? { id: (extension.name || '').toLowerCase(), name: extension.name, language: extension.lang || 'all', homeUrl: '' } : null);
+    if (!subSrc) return;
 
     const sourceMeta = {
       ...subSrc,
@@ -533,7 +531,9 @@ export default function ExtensionsView({
       }
     }
   };
-  handleOpenSourceBrowseRef.current = handleOpenSourceBrowse;
+  useEffect(() => {
+    handleOpenSourceBrowseRef.current = handleOpenSourceBrowse;
+  });
 
   // Search inside currently open Source Browser
   const handleSourceSearch = async (e) => {
@@ -859,8 +859,33 @@ export default function ExtensionsView({
               </form>
             )}
 
-            {/* Separate 18+ NSFW Search Form */}
-            {sourceSearchMode === 'nsfw' && (
+            {/* Separate 18+ NSFW Search Form (gated on explicit 18+ opt-in) */}
+            {sourceSearchMode === 'nsfw' && !showNsfw && (
+              <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-slate-200">
+                  <ShieldAlert className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                  <span>18+ NSFW search is hidden in Safe Mode. Enable 18+ Mode to search adult sources.</span>
+                </div>
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleNsfw}
+                    className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-all cursor-pointer"
+                  >
+                    Enable 18+ Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSourceSearchMode('standard')}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-all cursor-pointer"
+                  >
+                    Standard
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {sourceSearchMode === 'nsfw' && showNsfw && (
               <div className="space-y-3">
                 <form onSubmit={handleExecuteNsfwSearch} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                   <div className="relative flex-1">
@@ -2095,9 +2120,9 @@ export default function ExtensionsView({
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                       <span>{repo.extensionsCount || '1.6k+'} extensions available</span>
                     </span>
-                    {repo.website && (
+                    {sanitizeSafeUrl(repo.website, { allowHttp: true }) && (
                       <a
-                        href={repo.website}
+                        href={sanitizeSafeUrl(repo.website, { allowHttp: true })}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="hover:text-cyan-300 flex items-center gap-1 transition-colors"
@@ -2326,7 +2351,7 @@ function SourceDeckCard({ extension, showNsfw = false, onOpenBrowse, onTogglePin
   const lang = (extension.lang || 'all').toUpperCase();
   const rawSources = Array.isArray(extension.sources) ? extension.sources : [];
   const sources = showNsfw ? rawSources : rawSources.filter(s => !s?.isNsfw);
-  const primarySource = sources[0] || extension.sources?.[0];
+  const primarySource = sources[0] || null;
 
   return (
     <div className={`p-4 rounded-2xl border transition-all duration-300 flex flex-col justify-between gap-3 shadow-md group ${

@@ -30,6 +30,7 @@ import {
   setBookmark, 
   removeBookmark, 
   getBookmarkStatus,
+  isBookmarked as checkIsBookmarked,
   getLastRead, 
   getHistory,
   removeFromHistory,
@@ -38,6 +39,7 @@ import {
   importData,
   decodeDataFromUrl
 } from './services/storage';
+import { sanitizeSafeUrl } from '../server/htmlUtils.js';
 import { checkAllLibraryUpdates } from './services/updateService';
 
 import { 
@@ -260,6 +262,7 @@ export default function App() {
     setNsfwAllowedState(next);
     if (!next) {
       setActiveTab((prev) => (prev === 'nsfw' ? 'manga' : prev));
+      setSelectedSource((prev) => (prev === 'Toonily' ? 'All' : prev));
     }
   }, []);
 
@@ -383,23 +386,40 @@ export default function App() {
     };
   }, []);
 
-  // Handle Search Debounce
+  // Handle Search Debounce (cancellable + guaranteed loading reset)
   useEffect(() => {
     if (selectedSource === 'Toonily' || (!searchQuery.trim() && selectedGenre === 'All')) {
       setSearchMangaList((prev) => (prev.length > 0 ? [] : prev));
+      setSearchingManga(false);
       return;
     }
 
+    let cancelled = false;
     const timer = setTimeout(() => {
       setSearchingManga(true);
       const query = searchQuery.trim() || (selectedGenre !== 'All' ? selectedGenre : '');
-      searchManga(query).then((res) => {
-        setSearchMangaList(res);
-        setSearchingManga(false);
-      });
+      searchManga(query)
+        .then((res) => {
+          if (!cancelled) {
+            setSearchMangaList(Array.isArray(res) ? res : []);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSearchMangaList([]);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setSearchingManga(false);
+          }
+        });
     }, 450);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [searchQuery, selectedGenre, selectedSource]);
 
   // Direct Live Source Browse (Toonily) from Website & App Browse Bar
@@ -1169,7 +1189,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => {
-                                const target = directSourceError?.sourceUrl || 'https://toonily.com/';
+                                const target = sanitizeSafeUrl(directSourceError?.sourceUrl, { allowHttp: true }) || 'https://toonily.com/';
                                 if (typeof window !== 'undefined' && window.AndroidBridge?.openWebView) {
                                   window.AndroidBridge.openWebView(target, 'Toonily');
                                 } else if (typeof window !== 'undefined') {
@@ -1301,7 +1321,7 @@ export default function App() {
             }}
             onOpenReader={handleOpenReader}
             onSelectManga={handleOpenMangaDetails}
-            isBookmarked={!!bookmarks[selectedMangaId]}
+            isBookmarked={checkIsBookmarked(selectedMangaId)}
             bookmarkStatus={getBookmarkStatus(selectedMangaId)}
             onSetBookmark={handleSetBookmark}
             onRemoveBookmark={handleRemoveBookmark}

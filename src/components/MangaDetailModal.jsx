@@ -15,7 +15,6 @@ import {
   ChevronUp,
   Newspaper,
   ExternalLink,
-  Flame,
   Compass,
   Download,
   Trash2,
@@ -25,9 +24,10 @@ import {
   ArrowRightLeft
 } from 'lucide-react';
 import { getFallbackCover, fetchMangaDetails, fetchMangaRecommendations, fetchMangaNews, cleanTitle, decodeHtml, deduplicateChapters, getReliableCoverUrl, fetchLiveCover, isMachineId, unwrapProxyUrl, KNOWN_SERIES_TITLES, isRedundantChapterTitle } from '../services/mangaApi';
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import { searchNsfwSources, searchAllInstalledSources } from '../services/extensionManager';
 import { getReadChaptersForManga } from '../services/storage';
-import { downloadChapterOffline, getDownloadedChaptersForManga, deleteDownloadedChapter } from '../services/downloadManager';
+import { downloadChapterOffline, getDownloadedChaptersForManga, getDownloadedChaptersForMangaByAliases, deleteDownloadedChapter } from '../services/downloadManager';
 
 export default function MangaDetailModal({
   mangaId,
@@ -90,6 +90,8 @@ export default function MangaDetailModal({
     };
   }, []);
 
+  const loadMangaDataRef = useRef(null);
+
   const refreshDownloadedMap = useCallback(() => {
     const primaryId = manga?.id || activeMangaId;
     if (!primaryId) {
@@ -130,6 +132,7 @@ export default function MangaDetailModal({
     if (e) e.stopPropagation();
     if (!chap || !manga || activeDownloadingId || isBatchDownloading) return;
 
+    const sessionId = downloadSessionRef.current;
     setDownloadErrorMsg(null);
     setActiveDownloadingId(chap.id);
     setActiveDownloadPct(0);
@@ -141,22 +144,22 @@ export default function MangaDetailModal({
         coverUrl: initialCoverUrl || manga.coverUrl
       };
       const res = await downloadChapterOffline(targetManga, chap, (prog, total) => {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && downloadSessionRef.current === sessionId) {
           setActiveDownloadPct(computeProgressPct(prog, total));
         }
       });
-      if (isMountedRef.current) {
+      if (isMountedRef.current && downloadSessionRef.current === sessionId) {
         refreshDownloadedMap();
         if (!res?.success) {
           setDownloadErrorMsg(res?.error || `Could not download Chapter ${chap.chapter}.`);
         }
       }
     } catch (err) {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && downloadSessionRef.current === sessionId) {
         setDownloadErrorMsg(err?.message || `Failed to download Chapter ${chap.chapter}.`);
       }
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && downloadSessionRef.current === sessionId) {
         setActiveDownloadingId(null);
         setActiveDownloadPct(0);
       }
@@ -185,13 +188,17 @@ export default function MangaDetailModal({
     setVisibleChapterCount(200);
     setIsExpandedSynopsis(false);
     setDownloadErrorMsg(null);
+    setActiveDownloadingId(null);
+    setActiveDownloadPct(0);
+    setIsBatchDownloading(false);
+    setBatchProgressText('');
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTo({ top: 0, behavior: 'instant' });
     }
   }, [mangaId]);
 
   const handleSelectRecommendation = (rec) => {
-    if (!rec || !rec.id) return;
+    if (!rec || !rec.id || String(rec.id) === String(activeMangaId)) return;
     downloadSessionRef.current += 1;
     initialMangaRef.current = rec;
     setActiveMangaId(rec.id);
@@ -200,6 +207,10 @@ export default function MangaDetailModal({
     setLoading(true);
     setLoadingChapters(true);
     setDownloadErrorMsg(null);
+    setActiveDownloadingId(null);
+    setActiveDownloadPct(0);
+    setIsBatchDownloading(false);
+    setBatchProgressText('');
     setShowMigrateModal(false);
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
@@ -208,16 +219,17 @@ export default function MangaDetailModal({
     if (onSelectManga) {
       onSelectManga(rec.id, rec.coverUrl || '', rec);
     }
-    loadMangaData(false, rec.id);
+    loadMangaDataRef.current?.(false, rec.id);
   };
 
   const openSourceInWebView = (targetUrl, title) => {
-    if (!targetUrl || typeof window === 'undefined') return;
+    const safeUrl = sanitizeSafeUrl(targetUrl, { allowHttp: true });
+    if (!safeUrl || typeof window === 'undefined') return;
     if (window.AndroidBridge && typeof window.AndroidBridge.openWebView === 'function') {
-      window.AndroidBridge.openWebView(targetUrl, title || 'Source Browser');
+      window.AndroidBridge.openWebView(safeUrl, title || 'Source Browser');
       return;
     }
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleOpenMigratePicker = async (customQ = null) => {
@@ -288,7 +300,39 @@ export default function MangaDetailModal({
     const currentId = targetId || activeMangaId;
     if (!currentId) return;
     const reqSeq = ++loadSeqRef.current;
-    const sortDir = chapterSortRef.current;
+
+    const applyOfflineFallback = (targetSeriesId) => {
+      const preview = initialMangaRef.current;
+      const aliases = Array.isArray(preview?.aliases) ? preview.aliases : [];
+      const offlineMap = getDownloadedChaptersForMangaByAliases(targetSeriesId, aliases) || {};
+      const offlineVals = Object.values(offlineMap);
+      if (offlineVals.length === 0) return false;
+      const sortDir = chapterSortRef.current;
+      const firstMeta = offlineVals[0];
+      setManga({
+        id: targetSeriesId,
+        title: firstMeta.mangaTitle || preview?.title || 'Offline Manga',
+        englishTitle: firstMeta.mangaTitle || preview?.englishTitle || 'Offline Manga',
+        coverUrl: initialCoverUrl || firstMeta.coverUrl || preview?.coverUrl || '',
+        sourceName: firstMeta.sourceName || 'Offline',
+        status: 'Offline Saved',
+        tags: ['Offline'],
+        description: 'Viewing offline downloaded chapters stored on this device.'
+      });
+      const offlineChapters = offlineVals.map((m) => ({
+        id: m.chapterId,
+        chapter: m.chapterNumber || '1',
+        title: m.chapterTitle || '',
+        group: m.sourceName || 'Offline Saved',
+        publishedAt: m.downloadedAt || null
+      })).sort((a, b) => {
+        const numA = parseFloat(a.chapter) || 0;
+        const numB = parseFloat(b.chapter) || 0;
+        return sortDir === 'asc' ? numA - numB : numB - numA;
+      });
+      setChapters(offlineChapters);
+      return true;
+    };
 
     if (forceRefresh) {
       setIsRefreshing(true);
@@ -327,6 +371,7 @@ export default function MangaDetailModal({
           };
           setManga(mergedData);
           if (mergedData.chapters && Array.isArray(mergedData.chapters) && mergedData.chapters.length > 0) {
+            const sortDir = chapterSortRef.current;
             const uniqueChapters = deduplicateChapters(mergedData.chapters);
             const sorted = uniqueChapters.sort((a, b) => {
               const numA = parseFloat(a.chapter);
@@ -339,8 +384,8 @@ export default function MangaDetailModal({
               return 0;
             });
             setChapters(sorted);
-          } else if (!forceRefresh && !mergedData.cloudflareBlocked && !mergedData.error) {
-            // Auto-heal once only when not already explicitly blocked/errored
+          } else if (!forceRefresh && !mergedData.cloudflareBlocked && !mergedData.error && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            // Auto-heal once only when not already explicitly blocked/errored and online
             loadMangaData(true, currentId);
             return;
           } else {
@@ -399,37 +444,14 @@ export default function MangaDetailModal({
               if (isMountedRef.current && reqSeq === loadSeqRef.current) setLoadingNews(false);
             });
         } else {
-          const offlineMap = getDownloadedChaptersForManga(currentId) || {};
-          const offlineVals = Object.values(offlineMap);
-          if (offlineVals.length > 0) {
-            const firstMeta = offlineVals[0];
-            setManga({
-              id: currentId,
-              title: firstMeta.mangaTitle || 'Offline Manga',
-              englishTitle: firstMeta.mangaTitle || 'Offline Manga',
-              coverUrl: initialCoverUrl || firstMeta.coverUrl || '',
-              sourceName: firstMeta.sourceName || 'Offline',
-              status: 'Offline Saved',
-              tags: ['Offline'],
-              description: 'Viewing offline downloaded chapters stored on this device.'
-            });
-            const offlineChapters = offlineVals.map((m) => ({
-              id: m.chapterId,
-              chapter: m.chapterNumber || '1',
-              title: m.chapterTitle || '',
-              group: m.sourceName || 'Offline Saved',
-              publishedAt: m.downloadedAt || null
-            })).sort((a, b) => {
-              const numA = parseFloat(a.chapter) || 0;
-              const numB = parseFloat(b.chapter) || 0;
-              return sortDir === 'asc' ? numA - numB : numB - numA;
-            });
-            setChapters(offlineChapters);
-          }
+          applyOfflineFallback(currentId);
         }
       })
       .catch((err) => {
         console.error('loadMangaData error:', err);
+        if (isMountedRef.current && reqSeq === loadSeqRef.current) {
+          applyOfflineFallback(currentId);
+        }
       })
       .finally(() => {
         if (isMountedRef.current && reqSeq === loadSeqRef.current) {
@@ -441,6 +463,7 @@ export default function MangaDetailModal({
   }, [activeMangaId, initialCoverUrl]);
 
   useEffect(() => {
+    loadMangaDataRef.current = loadMangaData;
     loadMangaData(false);
   }, [loadMangaData]);
 
@@ -636,10 +659,15 @@ export default function MangaDetailModal({
               {/* Header Banner & Metadata Section */}
               <section className="relative p-5 sm:p-8 bg-gradient-to-b from-slate-900/90 to-[#0c1017]">
                 {/* Blurred background cover image */}
-                <div 
-                  className="absolute inset-0 bg-cover bg-center opacity-20 blur-2xl pointer-events-none"
-                  style={{ backgroundImage: `url(${initialCoverUrl || manga.coverUrl})` }}
-                />
+                {(() => {
+                  const safeBannerBg = sanitizeSafeUrl(initialCoverUrl || manga.coverUrl, { allowSafeImageData: true });
+                  return safeBannerBg ? (
+                    <div
+                      className="absolute inset-0 bg-cover bg-center opacity-20 blur-2xl pointer-events-none"
+                      style={{ backgroundImage: `url("${safeBannerBg.replace(/"/g, '%22')}")` }}
+                    />
+                  ) : null;
+                })()}
 
                 <div className="relative z-10 flex flex-col sm:flex-row gap-5 sm:gap-6 items-center sm:items-start text-center sm:text-left">
                   {/* Cover Art */}
@@ -828,6 +856,11 @@ export default function MangaDetailModal({
                               type="button"
                               onClick={() => {
                                 if (src.id !== activeMangaId) {
+                                  downloadSessionRef.current += 1;
+                                  setActiveDownloadingId(null);
+                                  setActiveDownloadPct(0);
+                                  setIsBatchDownloading(false);
+                                  setBatchProgressText('');
                                   setActiveMangaId(src.id);
                                 }
                               }}
@@ -901,7 +934,7 @@ export default function MangaDetailModal({
                             if (val === 'none') {
                               onRemoveBookmark(manga.id);
                             } else {
-                              onSetBookmark(manga.id, manga, val);
+                              onSetBookmark(manga.id, { ...manga, coverUrl: initialCoverUrl || manga.coverUrl }, val);
                             }
                           }}
                           className="w-full sm:w-auto appearance-none bg-slate-900 border border-white/10 text-slate-200 text-xs sm:text-sm font-semibold pl-8 pr-8 py-2.5 rounded-xl hover:border-rose-500/40 focus:outline-none focus:border-rose-500 cursor-pointer transition-all"

@@ -53,7 +53,7 @@ export default function HistoryView({
   };
 
   // Calculate stats
-  const safeHistory = Array.isArray(history) ? history : [];
+  const safeHistory = useMemo(() => (Array.isArray(history) ? history : []), [history]);
 
   const totalReadChapters = useMemo(() => {
     return safeHistory.reduce((acc, cur) => acc + (cur.readChapters?.length || 1), 0);

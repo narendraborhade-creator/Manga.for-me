@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { X, Download, Upload, Copy, Check, AlertCircle, ExternalLink, Globe, Sparkles } from 'lucide-react';
 import { exportData, importData, encodeDataForUrl } from '../services/storage';
+import { saveTextFilePortable } from '../services/downloadManager';
+import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 
 export default function BackupModal({ isOpen, onClose, onRefreshData }) {
   const [copied, setCopied] = useState(false);
@@ -8,71 +10,106 @@ export default function BackupModal({ isOpen, onClose, onRefreshData }) {
   const [importText, setImportText] = useState('');
   const [deployUrl, setDeployUrl] = useState(() => localStorage.getItem('kuroneko_deploy_url') || localStorage.getItem('kuroneko_vercel_url') || '');
   const [importStatus, setImportStatus] = useState(null); // { type: 'success' | 'error', message: string }
+  const timersRef = useRef([]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.length = 0;
+    };
+  }, []);
 
   if (!isOpen) return null;
 
+  const scheduleTimer = (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    timersRef.current.push(t);
+    return t;
+  };
+
   const handleDownload = () => {
     const json = exportData();
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `kuroneko_manga_backup_${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const ok = saveTextFilePortable(`kuroneko_manga_backup_${new Date().toISOString().slice(0, 10)}.json`, json, 'application/json');
+    setImportStatus(
+      ok
+        ? { type: 'success', message: 'Backup JSON saved!' }
+        : { type: 'error', message: 'Failed to export backup file on this device.' }
+    );
   };
 
   const handleCopy = () => {
     const json = exportData();
-    navigator.clipboard.writeText(json).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
-    });
-  };
-
-  const handleSyncToDeploy = () => {
-    if (!deployUrl.trim()) {
-      setImportStatus({ type: 'error', message: 'Please enter your Netlify or Vercel deployment URL (e.g. https://your-site.netlify.app).' });
+    if (!navigator.clipboard?.writeText) {
+      setImportStatus({ type: 'error', message: 'Clipboard API unavailable. Use Download Backup File instead.' });
       return;
     }
-    let target = deployUrl.trim();
+    navigator.clipboard.writeText(json)
+      .then(() => {
+        setCopied(true);
+        scheduleTimer(() => setCopied(false), 2500);
+      })
+      .catch(() => {
+        setImportStatus({ type: 'error', message: 'Could not access clipboard. Use Download Backup File instead.' });
+      });
+  };
+
+  const normalizeSyncDeployUrl = (raw) => {
+    let target = String(raw || '').trim();
+    if (!target) return '';
     if (!target.startsWith('http://') && !target.startsWith('https://')) {
       target = 'https://' + target;
     }
-    localStorage.setItem('kuroneko_deploy_url', target);
+    return sanitizeSafeUrl(target, { allowHttp: true }) || '';
+  };
+
+  const handleSyncToDeploy = () => {
+    const validTarget = normalizeSyncDeployUrl(deployUrl);
+    if (!validTarget) {
+      setImportStatus({ type: 'error', message: 'Please enter a valid https:// deployment URL (e.g. https://your-site.netlify.app).' });
+      return;
+    }
+    localStorage.setItem('kuroneko_deploy_url', validTarget);
     const json = exportData();
     const encoded = encodeDataForUrl(json);
     if (!encoded) {
       setImportStatus({ type: 'error', message: 'Failed to encode data. Please use "Download Backup File" instead.' });
       return;
     }
-    const cleanUrl = target.replace(/#.*$/, '').replace(/\/+$/, '');
+    const cleanUrl = validTarget.replace(/#.*$/, '').replace(/\/+$/, '');
     const migrationUrl = `${cleanUrl}/#sync_data=${encoded}`;
-    window.open(migrationUrl, '_blank');
+    window.open(migrationUrl, '_blank', 'noopener,noreferrer');
     setImportStatus({ type: 'success', message: 'Migration launched! Your deployed site tab will automatically restore all data.' });
   };
 
   const handleCopySyncLink = () => {
-    if (!deployUrl.trim()) {
-      setImportStatus({ type: 'error', message: 'Please enter your deployment URL first.' });
+    const validTarget = normalizeSyncDeployUrl(deployUrl);
+    if (!validTarget) {
+      setImportStatus({ type: 'error', message: 'Please enter a valid https:// deployment URL first.' });
       return;
     }
-    let target = deployUrl.trim();
-    if (!target.startsWith('http://') && !target.startsWith('https://')) {
-      target = 'https://' + target;
-    }
-    localStorage.setItem('kuroneko_deploy_url', target);
+    localStorage.setItem('kuroneko_deploy_url', validTarget);
     const json = exportData();
     const encoded = encodeDataForUrl(json);
-    const cleanUrl = target.replace(/#.*$/, '').replace(/\/+$/, '');
+    if (!encoded) {
+      setImportStatus({ type: 'error', message: 'Failed to encode backup data.' });
+      return;
+    }
+    const cleanUrl = validTarget.replace(/#.*$/, '').replace(/\/+$/, '');
     const migrationUrl = `${cleanUrl}/#sync_data=${encoded}`;
-    navigator.clipboard.writeText(migrationUrl).then(() => {
-      setCopiedSyncLink(true);
-      setTimeout(() => setCopiedSyncLink(false), 2500);
-      setImportStatus({ type: 'success', message: 'Direct sync link copied to clipboard!' });
-    });
+    if (!navigator.clipboard?.writeText) {
+      setImportStatus({ type: 'error', message: 'Clipboard API unavailable.' });
+      return;
+    }
+    navigator.clipboard.writeText(migrationUrl)
+      .then(() => {
+        setCopiedSyncLink(true);
+        scheduleTimer(() => setCopiedSyncLink(false), 2500);
+        setImportStatus({ type: 'success', message: 'Direct sync link copied to clipboard!' });
+      })
+      .catch(() => {
+        setImportStatus({ type: 'error', message: 'Could not access clipboard.' });
+      });
   };
 
   const handleImportText = () => {
@@ -81,7 +118,7 @@ export default function BackupModal({ isOpen, onClose, onRefreshData }) {
     if (ok) {
       setImportStatus({ type: 'success', message: 'Library and reading history successfully restored!' });
       if (onRefreshData) onRefreshData();
-      setTimeout(() => {
+      scheduleTimer(() => {
         onClose();
         setImportStatus(null);
         setImportText('');
@@ -102,7 +139,7 @@ export default function BackupModal({ isOpen, onClose, onRefreshData }) {
         if (ok) {
           setImportStatus({ type: 'success', message: 'Library restored from file!' });
           if (onRefreshData) onRefreshData();
-          setTimeout(() => {
+          scheduleTimer(() => {
             onClose();
             setImportStatus(null);
           }, 1500);

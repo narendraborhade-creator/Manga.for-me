@@ -305,8 +305,8 @@ export default function ReaderSettingsModal({
           </div>
         )}
 
-        {/* Direction for Single Page */}
-        {settings.readingMode === 'single' && (
+        {/* Direction for Single Page / Double Spread */}
+        {(settings.readingMode === 'single' || settings.readingMode === 'spread') && (
           <div>
             <label className="text-xs text-slate-300 block mb-1.5 font-medium">
               Reading Direction
