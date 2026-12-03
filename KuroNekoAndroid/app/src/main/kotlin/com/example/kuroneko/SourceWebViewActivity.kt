@@ -8,11 +8,13 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.kuroneko.data.MangaRepository
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -212,6 +214,15 @@ class SourceWebViewActivity : ComponentActivity() {
                     subtitleView.text = url
                 }
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (::webView.isInitialized) {
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    webView.destroy()
+                }
+                finish()
+                return true
+            }
         }
     }
 
@@ -234,9 +245,7 @@ class SourceWebViewActivity : ComponentActivity() {
         const val EXTRA_TITLE = "extra_title"
 
         fun isAllowedHttpUrl(url: String?): Boolean {
-            val u = url?.trim().orEmpty()
-            return u.startsWith("https://", ignoreCase = true) ||
-                u.startsWith("http://", ignoreCase = true)
+            return MangaRepository.isSafePublicHttpUrl(url, allowLocalhost = false)
         }
     }
 }

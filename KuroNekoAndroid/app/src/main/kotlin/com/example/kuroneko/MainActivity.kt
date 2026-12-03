@@ -12,8 +12,11 @@ import android.widget.FrameLayout
 import android.widget.ProgressBar
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.example.kuroneko.data.MangaRepository
+import java.net.URI
 
 class MainActivity : ComponentActivity() {
 
@@ -61,6 +64,11 @@ class MainActivity : ComponentActivity() {
 
         rootLayout.addView(webView)
         rootLayout.addView(progressBar)
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            insets
+        }
         setContentView(rootLayout)
 
         configureWebView()
@@ -91,11 +99,11 @@ class MainActivity : ComponentActivity() {
         settings.allowFileAccess = true
         settings.allowContentAccess = true
         // Required for Vite ES module (<script type="module">) bundles loaded from file:///android_asset/www/
-        // External untrusted origins are blocked from entering this WebView by shouldOverrideUrlLoading.
+        // External untrusted origins are prevented from entering this WebView by shouldOverrideUrlLoading.
         settings.allowFileAccessFromFileURLs = true
         settings.allowUniversalAccessFromFileURLs = false
         settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.mediaPlaybackRequiresUserGesture = false
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
@@ -134,19 +142,21 @@ class MainActivity : ComponentActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
-            private val interceptedCdnHosts = listOf(
+            private val interceptedCdnDomains = listOf(
                 "mangakatana.com",
                 "lowee.us",
                 "compsci88.com",
-                "planeptune",
-                "lastation",
+                "planeptune.us",
+                "lastation.us",
+                "leanbox.us",
+                "nepgear.us",
                 "weebcentral.com",
                 "mangadex.org",
                 "mangadex.network",
                 "mangapill.com",
                 "readdetectiveconan.com",
-                "asuracomic",
-                "asurascans",
+                "asuracomic.net",
+                "asurascans.com",
                 "afortunetellingprincess.com",
                 "kingofshojo.com",
                 "readsololeveling.org",
@@ -154,36 +164,52 @@ class MainActivity : ComponentActivity() {
                 "kakamanga.com",
                 "chapmanganato.com",
                 "mangakakalot.com",
-                "nhentai",
+                "nhentai.net",
+                "nhentai.to",
+                "nhentai.xxx",
                 "nhentaimg.com",
                 "supercdn.site",
-                "toonily",
+                "toonily.com",
+                "toonily.me",
                 "tnlycdn.com",
-                "tnlycdn",
-                "hiperdex",
-                "manhwa18",
+                "tnlycdn.xyz",
+                "hiperdex.com",
+                "manhwa18.com",
+                "manhwa18.cc",
+                "manhwa18.net",
                 "pornwa.us",
                 "pornwa.club",
-                "doujindesu",
-                "manytoon",
-                "hentairead",
-                "asmhentai",
-                "hentaifox",
-                "imhentai",
-                "allporncomic",
-                "e-hentai",
+                "doujindesu.tv",
+                "manytoon.com",
+                "hentairead.com",
+                "asmhentai.com",
+                "hentaifox.com",
+                "imhentai.xxx",
+                "allporncomic.com",
+                "e-hentai.org",
                 "ehgt.org",
                 "hath.network",
                 "b-cdn.net",
                 "wp.com",
-                "imgur",
-                "2xstorage",
-                "flamecomics",
-                "thunderscans",
-                "vortexscans",
+                "imgur.com",
+                "2xstorage.com",
+                "flamecomics.xyz",
+                "flamecomics.com",
+                "thunderscans.com",
+                "vortexscans.org",
                 "webtoons.com",
                 "pstatic.net"
             )
+
+            private val mkklCdnRegex = Regex("^(?:[a-z0-9-]+\\.)*mkklcdnv[a-z0-9]*\\.[a-z]{2,}$")
+
+            private fun isInterceptedCdnHost(host: String): Boolean {
+                if (host.isBlank() || host.startsWith("api.")) return false
+                if (mkklCdnRegex.matches(host)) return true
+                return interceptedCdnDomains.any { domain ->
+                    host == domain || host.endsWith(".$domain")
+                }
+            }
 
             private fun extractProxyTarget(urlStr: String, uri: Uri): String? {
                 var target = uri.getQueryParameter("url")
@@ -208,6 +234,9 @@ class MainActivity : ComponentActivity() {
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val uri = request?.url ?: return null
+                if (!request.method.equals("GET", ignoreCase = true)) {
+                    return super.shouldInterceptRequest(view, request)
+                }
                 val urlStr = uri.toString()
 
                 // Intercept /api/image-proxy?url=... and images.weserv.nl/?url=...
@@ -222,13 +251,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Intercept direct manga & extension CDN image domains to supply required Referer and User-Agent
+                // Intercept direct manga & extension CDN image domains to supply canonical origin Referer & User-Agent
                 val host = uri.host?.lowercase().orEmpty()
-                if (host.isNotBlank() &&
-                    !host.startsWith("api.") &&
-                    interceptedCdnHosts.any { host == it || host.endsWith(".$it") || host.contains(it) }
-                ) {
-                    val resp = repository.fetchImageStream(urlStr, host)
+                if (isInterceptedCdnHost(host)) {
+                    val resp = repository.fetchImageStream(urlStr)
                     if (resp != null) return resp
                 }
 
@@ -236,23 +262,27 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val uri = request?.url ?: return false
+                val uri = request?.url ?: return true
+                if (!uri.isHierarchical) return true
                 val scheme = uri.scheme?.lowercase().orEmpty()
                 val host = uri.host?.lowercase().orEmpty()
                 val cleanPath = uri.path?.lowercase().orEmpty()
 
-                // Keep bundled app assets, exact localhost, and GitHub Pages origin inside WebView
-                if (scheme == "file" && cleanPath.startsWith("/android_asset/")) {
-                    return false
-                }
-                if ((scheme == "http" || scheme == "https") &&
-                    (host == "localhost" || host == "127.0.0.1" ||
-                        (scheme == "https" && host == "narendraborhade-creator.github.io"))
-                ) {
-                    return false
+                // Keep bundled app assets strictly scoped to /android_asset/www/ without path traversal
+                if (scheme == "file") {
+                    if (host.isNotBlank()) return true
+                    val normalizedPath = try {
+                        URI(uri.toString()).normalize().path?.lowercase().orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (normalizedPath.startsWith("/android_asset/www/") && !normalizedPath.contains("..")) {
+                        return false
+                    }
+                    return true
                 }
 
-                // Trigger native DownloadManager for http(s) APK / CBZ links without opening arbitrary external hosts inside privileged WebView
+                // Trigger native DownloadManager for http(s) APK / CBZ links BEFORE in-app origin allowlist
                 if ((scheme == "http" || scheme == "https") &&
                     (cleanPath.endsWith(".apk") || cleanPath.endsWith(".cbz"))
                 ) {
@@ -264,6 +294,13 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
 
+                if ((scheme == "http" || scheme == "https") &&
+                    (host == "localhost" || host == "127.0.0.1" ||
+                        (scheme == "https" && host == "narendraborhade-creator.github.io"))
+                ) {
+                    return false
+                }
+
                 // Open external http(s) links (like Discord, Patreon, MangaUpdates) in device browser
                 if (scheme != "http" && scheme != "https") {
                     return true
@@ -272,20 +309,38 @@ class MainActivity : ComponentActivity() {
                     val intent = Intent(Intent.ACTION_VIEW, uri)
                     startActivity(intent)
                     true
-                } catch (e: Exception) {
-                    false
+                } catch (_: Exception) {
+                    true
                 }
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 super.onReceivedError(view, request, error)
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (::webView.isInitialized) {
+                    webView.removeJavascriptInterface("AndroidBridge")
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    webView.destroy()
+                }
+                recreate()
+                return true
+            }
         }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) {
+            webView.onResume()
             webView.post {
                 webView.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('kuroneko:webview_returned'));",
@@ -296,8 +351,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        webView.destroy()
+        if (::webView.isInitialized) {
+            webView.removeJavascriptInterface("AndroidBridge")
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
         super.onDestroy()
     }
 }

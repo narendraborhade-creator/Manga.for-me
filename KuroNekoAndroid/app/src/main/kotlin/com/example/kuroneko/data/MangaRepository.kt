@@ -9,31 +9,42 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.SequenceInputStream
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.regex.Pattern
 
 class MangaRepository(context: Context) {
 
+    private val appContext = context.applicationContext
+
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("kuroneko_prefs", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("kuroneko_prefs", Context.MODE_PRIVATE)
 
     private val webViewUserAgent: String = try {
-        WebSettings.getDefaultUserAgent(context).takeIf { it.isNotBlank() } ?: MODERN_USER_AGENT
+        WebSettings.getDefaultUserAgent(appContext).takeIf { it.isNotBlank() } ?: MODERN_USER_AGENT
     } catch (_: Exception) {
         MODERN_USER_AGENT
     }
@@ -44,52 +55,7 @@ class MangaRepository(context: Context) {
         return if (isMangaDex) "KuroNekoMobile/1.0" else webViewUserAgent
     }
 
-    private val webViewCookieJar = object : CookieJar {
-        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            if (cookies.isEmpty()) return
-            try {
-                val cm = CookieManager.getInstance()
-                val urlStr = url.toString()
-                for (cookie in cookies) {
-                    cm.setCookie(urlStr, cookie.toString())
-                }
-                cm.flush()
-            } catch (_: Exception) {}
-        }
-
-        override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            return try {
-                val cm = CookieManager.getInstance()
-                val rawHeader = cm.getCookie(url.toString()) ?: return emptyList()
-                rawHeader.split(";").mapNotNull { pair ->
-                    val trimmed = pair.trim()
-                    val eqIdx = trimmed.indexOf('=')
-                    if (eqIdx <= 0) return@mapNotNull null
-                    val name = trimmed.substring(0, eqIdx).trim()
-                    val value = trimmed.substring(eqIdx + 1).trim()
-                    try {
-                        Cookie.Builder()
-                            .name(name)
-                            .value(value)
-                            .domain(url.host)
-                            .path("/")
-                            .build()
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
-            } catch (_: Exception) {
-                emptyList()
-            }
-        }
-    }
-
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(webViewCookieJar)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient = getOrCreateHttpClient(appContext)
 
     private val slugMap: Map<String, String> = mapOf(
         "01J76XY7E9FNDZ1DBBM6PBJPFK" to "one-piece.49",
@@ -203,11 +169,274 @@ class MangaRepository(context: Context) {
 
     private data class ImagePayload(val bytes: ByteArray, val mimeType: String)
 
-    private companion object {
+    companion object {
         const val MODERN_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         const val MAX_OFFLINE_IMAGE_BYTES = 15 * 1024 * 1024
         const val MAX_STREAM_IMAGE_BYTES = 25 * 1024 * 1024
+        const val MAX_TEXT_RESPONSE_BYTES = 8 * 1024 * 1024
+        private val ipv4LiteralRegex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+        @Volatile
+        private var sharedHttpClient: OkHttpClient? = null
+        private val lastCookieFlushAt = AtomicLong(0L)
+
+        private val webViewCookieJar = object : CookieJar {
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                if (cookies.isEmpty()) return
+                try {
+                    val cm = CookieManager.getInstance()
+                    val urlStr = url.toString()
+                    for (cookie in cookies) {
+                        cm.setCookie(urlStr, cookie.toString())
+                    }
+                    val now = System.currentTimeMillis()
+                    val prev = lastCookieFlushAt.get()
+                    if (now - prev >= 10_000L && lastCookieFlushAt.compareAndSet(prev, now)) {
+                        cm.flush()
+                    }
+                } catch (_: Exception) {}
+            }
+
+            override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                return try {
+                    val cm = CookieManager.getInstance()
+                    val rawHeader = cm.getCookie(url.toString()) ?: return emptyList()
+                    rawHeader.split(";").mapNotNull { pair ->
+                        val trimmed = pair.trim()
+                        val eqIdx = trimmed.indexOf('=')
+                        if (eqIdx <= 0) return@mapNotNull null
+                        val name = trimmed.substring(0, eqIdx).trim()
+                        val value = trimmed.substring(eqIdx + 1).trim()
+                        try {
+                            Cookie.Builder()
+                                .name(name)
+                                .value(value)
+                                .domain(url.host)
+                                .path("/")
+                                .build()
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        }
+
+        private fun getOrCreateHttpClient(appCtx: Context): OkHttpClient {
+            return sharedHttpClient ?: synchronized(this) {
+                sharedHttpClient ?: OkHttpClient.Builder()
+                    .cookieJar(webViewCookieJar)
+                    .cache(Cache(File(appCtx.cacheDir, "kuroneko_http_cache"), 50L * 1024L * 1024L))
+                    .callTimeout(25, TimeUnit.SECONDS)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .writeTimeout(15, TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .build()
+                    .also { sharedHttpClient = it }
+            }
+        }
+
+        private fun isPublicIpv4(host: String, allowLoopback: Boolean): Boolean {
+            if (host.all { it.isDigit() }) return false
+            if (Regex("^(?:0[xX][0-9a-fA-F]+|0[0-7]+|\\d+)(?:\\.(?:0[xX][0-9a-fA-F]+|0[0-7]+|\\d+)){1,3}$").matches(host)) {
+                val segs = host.split('.')
+                if (segs.any { s -> s.startsWith("0x", ignoreCase = true) || (s.length > 1 && s.startsWith('0')) } || segs.size != 4) {
+                    return false
+                }
+            }
+            val match = ipv4LiteralRegex.matchEntire(host) ?: return true
+            val octets = (1..4).map { match.groupValues[it].toIntOrNull() ?: return false }
+            if (octets.any { it < 0 || it > 255 }) return false
+            val a = octets[0]
+            val b = octets[1]
+            if (a == 127) return allowLoopback && b == 0 && octets[2] == 0 && octets[3] == 1
+            if (a == 0 || a == 10 || a >= 224) return false
+            if (a == 169 && b == 254) return false
+            if (a == 172 && b in 16..31) return false
+            if (a == 192 && b == 168) return false
+            if (a == 100 && b in 64..127) return false
+            return true
+        }
+
+        fun isSafePublicHttpUrl(rawUrl: String?, allowLocalhost: Boolean = false): Boolean {
+            val trimmed = rawUrl?.trim().orEmpty()
+            if (trimmed.isBlank()) return false
+            val parsed = trimmed.toHttpUrlOrNull() ?: return false
+            if (parsed.scheme != "http" && parsed.scheme != "https") return false
+            if (parsed.username.isNotBlank() || parsed.password.isNotBlank()) return false
+            val host = parsed.host.trimEnd('.').lowercase()
+            if (host.isBlank()) return false
+            if (host == "localhost" || host.endsWith(".localhost")) {
+                return allowLocalhost
+            }
+            if (host.endsWith(".local") || host.endsWith(".internal") || host == "metadata.google.internal") {
+                return false
+            }
+            if (host.contains(':')) {
+                if (host == "::" || host.startsWith("fe80:") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+                    return false
+                }
+                if (host == "::1") return allowLocalhost
+                if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("ff")) return false
+                if (host.startsWith("::ffff:")) {
+                    return isPublicIpv4(host.removePrefix("::ffff:"), allowLocalhost)
+                }
+                return true
+            }
+            if (!isPublicIpv4(host, allowLocalhost)) {
+                return false
+            }
+            return host.contains('.')
+        }
+
+        fun resolveImageReferer(url: String): String {
+            return when {
+                url.contains("mangakatana.com", ignoreCase = true) -> "https://mangakatana.com/"
+                url.contains("lowee.us", ignoreCase = true) ||
+                    url.contains("compsci88.com", ignoreCase = true) ||
+                    url.contains("planeptune", ignoreCase = true) ||
+                    url.contains("lastation", ignoreCase = true) ||
+                    url.contains("leanbox.us", ignoreCase = true) ||
+                    url.contains("nepgear.us", ignoreCase = true) ||
+                    url.contains("weebcentral.com", ignoreCase = true) -> "https://weebcentral.com/"
+                url.contains("mangadex.org", ignoreCase = true) ||
+                    url.contains("mangadex.network", ignoreCase = true) -> "https://mangadex.org/"
+                url.contains("mangapill.com", ignoreCase = true) ||
+                    url.contains("readdetectiveconan.com", ignoreCase = true) -> "https://mangapill.com/"
+                url.contains("asuracomic", ignoreCase = true) ||
+                    url.contains("asurascans", ignoreCase = true) -> "https://asurascans.com/"
+                url.contains("flamecomics", ignoreCase = true) -> "https://flamecomics.xyz/"
+                url.contains("thunderscans", ignoreCase = true) -> "https://thunderscans.com/"
+                url.contains("vortexscans", ignoreCase = true) -> "https://vortexscans.org/"
+                url.contains("webtoons.com", ignoreCase = true) ||
+                    url.contains("pstatic.net", ignoreCase = true) -> "https://www.webtoons.com/"
+                url.contains("afortunetellingprincess.com", ignoreCase = true) -> "https://afortunetellingprincess.com/"
+                url.contains("kingofshojo.com", ignoreCase = true) -> "https://kingofshojo.com/"
+                url.contains("readsololeveling.org", ignoreCase = true) -> "https://readsololeveling.org/"
+                url.contains("manga18fx.com", ignoreCase = true) -> "https://manga18fx.com/"
+                url.contains("kakamanga.com", ignoreCase = true) ||
+                    url.contains("2xstorage", ignoreCase = true) ||
+                    url.contains("mkklcdnv", ignoreCase = true) ||
+                    url.contains("chapmanganato.com", ignoreCase = true) ||
+                    url.contains("mangakakalot.com", ignoreCase = true) -> "https://www.kakamanga.com/"
+                url.contains("nhentai.to", ignoreCase = true) ||
+                    url.contains("supercdn.site", ignoreCase = true) -> "https://nhentai.to/"
+                url.contains("nhentai.xxx", ignoreCase = true) ||
+                    url.contains("nhentaimg.com", ignoreCase = true) -> "https://nhentai.xxx/"
+                url.contains("nhentai", ignoreCase = true) -> "https://nhentai.net/"
+                url.contains("toonily", ignoreCase = true) ||
+                    url.contains("tnlycdn", ignoreCase = true) -> "https://toonily.com/"
+                url.contains("hiperdex", ignoreCase = true) -> "https://hiperdex.com/"
+                url.contains("pornwa.club", ignoreCase = true) ||
+                    url.contains("manhwa18.net", ignoreCase = true) -> "https://manhwa18.net/"
+                url.contains("pornwa.us", ignoreCase = true) -> "https://manhwa18.com/"
+                url.contains("manhwa18.cc", ignoreCase = true) -> "https://manhwa18.cc/"
+                url.contains("manhwa18", ignoreCase = true) -> "https://manhwa18.com/"
+                url.contains("doujindesu", ignoreCase = true) -> "https://doujindesu.tv/"
+                url.contains("manytoon", ignoreCase = true) -> "https://manytoon.com/"
+                url.contains("hentairead", ignoreCase = true) -> "https://hentairead.com/"
+                url.contains("asmhentai", ignoreCase = true) -> "https://asmhentai.com/"
+                url.contains("hentaifox", ignoreCase = true) -> "https://hentaifox.com/"
+                url.contains("imhentai", ignoreCase = true) -> "https://imhentai.xxx/"
+                url.contains("allporncomic", ignoreCase = true) -> "https://allporncomic.com/"
+                url.contains("e-hentai", ignoreCase = true) ||
+                    url.contains("ehgt.org", ignoreCase = true) ||
+                    url.contains("hath.network", ignoreCase = true) -> "https://e-hentai.org/"
+                else -> {
+                    val parsed = url.toHttpUrlOrNull()
+                    if (parsed != null) {
+                        if ((parsed.scheme == "https" && parsed.port != 443) || (parsed.scheme == "http" && parsed.port != 80)) {
+                            "${parsed.scheme}://${parsed.host}:${parsed.port}/"
+                        } else {
+                            "${parsed.scheme}://${parsed.host}/"
+                        }
+                    } else {
+                        "https://mangakatana.com/"
+                    }
+                }
+            }
+        }
+
+        fun hasImageMagicBytes(bytes: ByteArray, len: Int = bytes.size): Boolean {
+            if (len <= 0 || bytes.isEmpty()) return false
+            val n = minOf(len, bytes.size)
+            val isJpeg = n >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+            val isPng = n >= 4 &&
+                bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+            val isWebp = n >= 12 &&
+                bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() &&
+                bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() &&
+                bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() &&
+                bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
+            val isGif = n >= 3 &&
+                bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte()
+            val isAvif = n >= 12 &&
+                bytes[4] == 0x66.toByte() && bytes[5] == 0x74.toByte() &&
+                bytes[6] == 0x79.toByte() && bytes[7] == 0x70.toByte() &&
+                bytes[8] == 0x61.toByte() && bytes[9] == 0x76.toByte() &&
+                bytes[10] == 0x69.toByte() && (bytes[11] == 0x66.toByte() || bytes[11] == 0x73.toByte())
+            return isJpeg || isPng || isWebp || isGif || isAvif
+        }
+
+        fun detectImageMimeType(url: String, rawContentType: String, bytes: ByteArray, len: Int = bytes.size): String {
+            if (rawContentType.startsWith("image/", ignoreCase = true) &&
+                !rawContentType.contains("octet-stream", ignoreCase = true)
+            ) {
+                return rawContentType
+            }
+            val n = minOf(len, bytes.size)
+            return when {
+                n >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
+                n >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                    bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() -> "image/png"
+                n >= 12 && bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() &&
+                    bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() -> "image/webp"
+                n >= 3 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte() -> "image/gif"
+                n >= 12 && bytes[4] == 0x66.toByte() && bytes[5] == 0x74.toByte() &&
+                    bytes[8] == 0x61.toByte() && bytes[9] == 0x76.toByte() -> "image/avif"
+                url.contains(".png", ignoreCase = true) -> "image/png"
+                url.contains(".webp", ignoreCase = true) -> "image/webp"
+                url.contains(".avif", ignoreCase = true) -> "image/avif"
+                url.contains(".gif", ignoreCase = true) -> "image/gif"
+                url.contains(".svg", ignoreCase = true) -> "image/svg+xml"
+                else -> "image/jpeg"
+            }
+        }
+
+        private val imageAttrOrder = listOf(
+            "data-src",
+            "data-lazy-src",
+            "data-original",
+            "data-cfsrc",
+            "data-srcset",
+            "src",
+            "srcset"
+        )
+
+        fun extractBestImgUrlFromTag(attrs: String, baseOrigin: String): String {
+            for (attrName in imageAttrOrder) {
+                val match = Regex("(?:^|[\\s\"'])$attrName\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(attrs)
+                    ?: continue
+                var rawSrc = match.groupValues[1]
+                    .split(",").firstOrNull()?.trim()?.split(Regex("\\s+"))?.firstOrNull().orEmpty()
+                if (rawSrc.isBlank() || rawSrc.startsWith("data:", true)) continue
+                if (rawSrc.startsWith("//")) {
+                    rawSrc = "https:$rawSrc"
+                } else if (rawSrc.startsWith("/")) {
+                    val origin = baseOrigin.trimEnd('/')
+                    if (origin.isNotBlank()) rawSrc = "$origin$rawSrc"
+                }
+                if (rawSrc.startsWith("http://", true) || rawSrc.startsWith("https://", true)) {
+                    return rawSrc
+                }
+            }
+            return ""
+        }
     }
 
     // Pre-populated verified catalog with direct CDN URLs (zero Vercel load)
@@ -610,14 +839,20 @@ class MangaRepository(context: Context) {
         var isAdult = false
         try {
             val cleanId = mangaId.replace(Regex("^anilist:"), "").toIntOrNull()
-            val query = if (cleanId != null) {
-                "query { Media(id: $cleanId, type: MANGA) { isAdult title { romaji english native userPreferred } synonyms } }"
+            val bodyObj = if (cleanId != null) {
+                JSONObject().apply {
+                    put("query", "query (\$id: Int) { Media(id: \$id, type: MANGA) { isAdult title { romaji english native userPreferred } synonyms } }")
+                    put("variables", JSONObject().apply { put("id", cleanId) })
+                }
             } else if (title.isNotBlank()) {
-                val safeT = JSONObject.quote(title)
-                "query { Media(search: $safeT, type: MANGA) { isAdult title { romaji english native userPreferred } synonyms } }"
-            } else return AniListMeta(false, emptyList())
+                JSONObject().apply {
+                    put("query", "query (\$search: String) { Media(search: \$search, type: MANGA) { isAdult title { romaji english native userPreferred } synonyms } }")
+                    put("variables", JSONObject().apply { put("search", title) })
+                }
+            } else {
+                return AniListMeta(false, emptyList())
+            }
 
-            val bodyObj = JSONObject().apply { put("query", query) }
             val reqBody = bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
             val req = Request.Builder()
                 .url("https://graphql.anilist.co")
@@ -720,8 +955,10 @@ class MangaRepository(context: Context) {
                         val cleanText = rawText.replace(Regex("\\s+"), " ").replace(Regex("Last Read.*", RegexOption.IGNORE_CASE), "").trim()
                         val numMatch = Regex("(?:Chapter|Ch\\.?|Episode|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(cleanText)
                             ?: Regex("([0-9.]+)").find(cleanText)
-                        val num = numMatch?.groupValues?.get(1) ?: "1"
-                        map[num] = chapId
+                        val num = numMatch?.groupValues?.getOrNull(1)
+                        if (!num.isNullOrBlank()) {
+                            map[num] = chapId
+                        }
                     }
                     val direct = map[cleanChNum] ?: map[chNum]
                     if (direct != null) return direct
@@ -802,6 +1039,13 @@ class MangaRepository(context: Context) {
                 ?: "1"
         }
 
+        val isAniListTarget = mangaId.startsWith("anilist:") || chapterId.startsWith("anilist_ch:")
+        val prefetchedAniMeta = if (isAniListTarget && requestedTitle.isNotBlank()) {
+            fetchAniListMeta(mangaId, requestedTitle)
+        } else {
+            null
+        }
+
         val isExplicitNsfw = mangaId.startsWith("m18:") || mangaId.startsWith("manga18:") ||
             mangaId.startsWith("toonily:") || chapterId.startsWith("toonily_ch:") ||
             chapterId.startsWith("toonily:") || mangaId.startsWith("ext:") ||
@@ -817,10 +1061,11 @@ class MangaRepository(context: Context) {
                         .url(targetUrl)
                         .header("User-Agent", webViewUserAgent)
                         .header("Referer", "https://toonily.com/")
+                        .header("Cookie", "toonily-mature=1")
                         .build()
                     httpClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
-                            val html = resp.body?.string().orEmpty()
+                            val html = readBoundedBody(resp.body)
                             val pageList = extractToonilyReaderImages(html, targetUrl)
                             if (pageList.isNotEmpty()) {
                                 return@withContext pageList
@@ -847,24 +1092,12 @@ class MangaRepository(context: Context) {
                         .build()
                     httpClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
-                            val html = resp.body?.string().orEmpty()
+                            val html = readBoundedBody(resp.body)
                             val containerMatch = Pattern.compile("<div[^>]+class=[\"'][^\"']*(?:reading-content|read-content|chapter-content|wp-manga-chapter)[^\"']*[\"'][^>]*>([\\s\\S]{0,120000})", Pattern.CASE_INSENSITIVE).matcher(html)
                             val scanHtml = if (containerMatch.find()) containerMatch.group(1).orEmpty() else html
                             val hasContainer = scanHtml != html
-                            val p = Pattern.compile("<img\\b[^>]+(?:data-src|data-lazy-src|data-original|src)=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
-                            val m = p.matcher(scanHtml)
-                            val pageList = mutableListOf<ReaderPage>()
-                            val seenUrls = mutableSetOf<String>()
-                            while (m.find()) {
-                                var imgUrl = m.group(1).orEmpty().trim()
-                                if (imgUrl.isBlank() || imgUrl.startsWith("data:")) continue
-                                if (imgUrl.startsWith("//")) imgUrl = "https:$imgUrl"
-                                val lower = imgUrl.lowercase()
-                                if (lower.contains("logo") || lower.contains("favicon") || lower.contains("avatar") || lower.contains("banner") || lower.contains("spinner") || lower.contains("1x1")) continue
-                                val looksLikePage = hasContainer || lower.contains("/online/") || lower.contains("/webtoon/") || lower.contains("/wp-manga/") || Regex("\\.(jpg|jpeg|png|webp|avif)").containsMatchIn(lower)
-                                if (looksLikePage && seenUrls.add(imgUrl)) {
-                                    pageList.add(ReaderPage(pageNumber = pageList.size + 1, imageUrl = imgUrl))
-                                }
+                            val pageList = extractHtmlImagePages(scanHtml, "https://manga18fx.com") { lower ->
+                                hasContainer || lower.contains("/online/") || lower.contains("/webtoon/") || lower.contains("/wp-manga/") || Regex("\\.(jpg|jpeg|png|webp|avif)").containsMatchIn(lower)
                             }
                             if (pageList.isNotEmpty()) {
                                 return@withContext pageList
@@ -879,8 +1112,10 @@ class MangaRepository(context: Context) {
             return@withContext emptyList()
         }
 
+        val allowSfwFallback = prefetchedAniMeta?.isAdult != true
+
         // 1. Direct MangaPill Scraper (One Piece, Berserk, Death Note, Bleach, Naruto, Chainsaw Man, Jujutsu Kaisen, etc.)
-        if (chapterId.matches(Regex("^[0-9]+-[0-9]+/.*")) || chapterId.startsWith("mp:") || mangaId.matches(Regex("^[0-9]+/[a-z0-9-]+"))) {
+        if (allowSfwFallback && (chapterId.matches(Regex("^[0-9]+-[0-9]+/.*")) || chapterId.startsWith("mp:") || mangaId.matches(Regex("^[0-9]+/[a-z0-9-]+")))) {
             try {
                 var mpPath = chapterId.replace(Regex("^mp:"), "").trim()
                 if (!mpPath.contains("/")) {
@@ -945,7 +1180,7 @@ class MangaRepository(context: Context) {
             candidateTitles.add(mangaId.replace(Regex("[-_:]"), " "))
         }
 
-        if (wcChapId.isNullOrBlank() || !wcChapId.matches(Regex("^[0-9A-Za-z]{26}$"))) {
+        if (allowSfwFallback && (wcChapId.isNullOrBlank() || !wcChapId.matches(Regex("^[0-9A-Za-z]{26}$")))) {
             var wcSeriesId = resolveWeebCentralSeries(mangaId, requestedTitle)
             if (wcSeriesId == null) {
                 for (cand in candidateTitles) {
@@ -971,7 +1206,7 @@ class MangaRepository(context: Context) {
             }
         }
 
-        if (!wcChapId.isNullOrBlank() && wcChapId.matches(Regex("^[0-9A-Za-z]{26}$"))) {
+        if (allowSfwFallback && !wcChapId.isNullOrBlank() && wcChapId.matches(Regex("^[0-9A-Za-z]{26}$"))) {
             try {
                 val url = "https://weebcentral.com/chapters/$wcChapId/images?is_prev=False&current_page=1&reading_style=long_strip"
                 val request = Request.Builder()
@@ -1016,8 +1251,7 @@ class MangaRepository(context: Context) {
             specificChSlug = "c$num"
         }
 
-        // Dynamic search on MangaKatana if slug unknown, enforcing authentic title matching
-        if (slug == null) {
+        if (allowSfwFallback && slug == null) {
             if (requestedTitle.isNotBlank()) {
                 slug = searchKatanaSlug(requestedTitle)
             }
@@ -1042,7 +1276,7 @@ class MangaRepository(context: Context) {
             }
         }
 
-        if (slug != null) {
+        if (allowSfwFallback && slug != null) {
             try {
                 val targetSlug = if (!specificChSlug.isNullOrBlank()) specificChSlug else "c$num"
                 val url = "https://mangakatana.com/manga/$slug/$targetSlug"
@@ -1054,14 +1288,14 @@ class MangaRepository(context: Context) {
 
                 httpClient.newCall(request).execute().use { response ->
                     if (response.isSuccessful) {
-                        val html = response.body?.string().orEmpty()
-                        // Extract all JS arrays in chapter HTML and pick the one with the maximum count of valid image URLs
-                        val anyArrPattern = Pattern.compile("var\\s+[a-zA-Z0-9_]+\\s*=\\s*\\[([^\\]]*https?:[^\\]]*)\\]", Pattern.CASE_INSENSITIVE)
-                        val anyMatcher = anyArrPattern.matcher(html)
+                        val html = readBoundedBody(response.body)
                         var bestUrls = emptyList<String>()
 
-                        while (anyMatcher.find()) {
-                            val content = anyMatcher.group(1).orEmpty()
+                        // Prioritize MangaKatana's primary `var thzq = [...]` image array first
+                        val thzqPattern = Pattern.compile("var\\s+thzq\\s*=\\s*\\[([^\\]]+)\\]", Pattern.CASE_INSENSITIVE)
+                        val thzqMatcher = thzqPattern.matcher(html)
+                        if (thzqMatcher.find()) {
+                            val content = thzqMatcher.group(1).orEmpty()
                             val urlPattern = Pattern.compile("['\"](https?://[^'\"]+)['\"]")
                             val urlMatcher = urlPattern.matcher(content)
                             val urls = mutableListOf<String>()
@@ -1069,16 +1303,14 @@ class MangaRepository(context: Context) {
                                 val u = urlMatcher.group(1)
                                 if (!u.isNullOrBlank()) urls.add(u)
                             }
-                            if (urls.size > bestUrls.size) {
-                                bestUrls = urls
-                            }
+                            bestUrls = urls
                         }
 
                         if (bestUrls.isEmpty()) {
-                            val thzqPattern = Pattern.compile("var\\s+thzq\\s*=\\s*\\[([^\\]]+)\\]", Pattern.CASE_INSENSITIVE)
-                            val thzqMatcher = thzqPattern.matcher(html)
-                            if (thzqMatcher.find()) {
-                                val content = thzqMatcher.group(1).orEmpty()
+                            val anyArrPattern = Pattern.compile("var\\s+[a-zA-Z0-9_]+\\s*=\\s*\\[([^\\]]*https?:[^\\]]*)\\]", Pattern.CASE_INSENSITIVE)
+                            val anyMatcher = anyArrPattern.matcher(html)
+                            while (anyMatcher.find()) {
+                                val content = anyMatcher.group(1).orEmpty()
                                 val urlPattern = Pattern.compile("['\"](https?://[^'\"]+)['\"]")
                                 val urlMatcher = urlPattern.matcher(content)
                                 val urls = mutableListOf<String>()
@@ -1086,7 +1318,9 @@ class MangaRepository(context: Context) {
                                     val u = urlMatcher.group(1)
                                     if (!u.isNullOrBlank()) urls.add(u)
                                 }
-                                bestUrls = urls
+                                if (urls.size > bestUrls.size) {
+                                    bestUrls = urls
+                                }
                             }
                         }
 
@@ -1104,7 +1338,7 @@ class MangaRepository(context: Context) {
         }
 
         // 4. A Fortune-Telling Princess direct CDN
-        if (!mangaId.startsWith("anilist:") && (mangaId.contains("fortune-telling") || chapterId.contains("ftp") || requestedTitle.contains("fortune-telling princess", true))) {
+        if (allowSfwFallback && !mangaId.startsWith("anilist:") && (mangaId.contains("fortune-telling") || chapterId.contains("ftp") || requestedTitle.contains("fortune-telling princess", true))) {
             val pageList = (1..28).map { p ->
                 ReaderPage(pageNumber = p, imageUrl = "https://afortunetellingprincess.com/wp-content/uploads/manga/a-fortune-telling-princess-manhwa/chapter-$num/$p.jpg")
             }
@@ -1112,8 +1346,8 @@ class MangaRepository(context: Context) {
         }
 
         // 4b. AniList 18+ Adult search on Manga18fx before MangaDex fallback
-        if ((mangaId.startsWith("anilist:") || chapterId.startsWith("anilist_ch:")) && requestedTitle.isNotBlank()) {
-            val aniMeta = fetchAniListMeta(mangaId, requestedTitle)
+        if (isAniListTarget && requestedTitle.isNotBlank()) {
+            val aniMeta = prefetchedAniMeta ?: fetchAniListMeta(mangaId, requestedTitle)
             if (aniMeta.isAdult) {
                 for (candTitle in aniMeta.titles.take(2)) {
                     try {
@@ -1125,7 +1359,7 @@ class MangaRepository(context: Context) {
                             .build()
                         httpClient.newCall(sReq).execute().use { sResp ->
                             if (sResp.isSuccessful) {
-                                val sHtml = sResp.body?.string().orEmpty()
+                                val sHtml = readBoundedBody(sResp.body)
                                 val cardPat = Pattern.compile("<a[^>]+href=\"(?:https?://manga18fx\\.com)?/manga/([^\"#?/]+)/?\"[^>]*?(?:title=\"([^\"]+)\")?", Pattern.CASE_INSENSITIVE)
                                 val cardM = cardPat.matcher(sHtml)
                                 while (cardM.find()) {
@@ -1136,17 +1370,9 @@ class MangaRepository(context: Context) {
                                     val chReq = Request.Builder().url(chUrl).header("User-Agent", webViewUserAgent).header("Referer", "https://manga18fx.com/").build()
                                     httpClient.newCall(chReq).execute().use { chResp ->
                                         if (chResp.isSuccessful) {
-                                            val chHtml = chResp.body?.string().orEmpty()
-                                            val imgPat = Pattern.compile("<img\\b[^>]+(?:data-src|data-lazy-src|src)=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
-                                            val imgM = imgPat.matcher(chHtml)
-                                            val pagesOut = mutableListOf<ReaderPage>()
-                                            while (imgM.find()) {
-                                                var u = imgM.group(1).orEmpty().trim()
-                                                if (u.startsWith("//")) u = "https:$u"
-                                                val lower = u.lowercase()
-                                                if (!lower.contains("logo") && !lower.contains("favicon") && !lower.contains("avatar") && (lower.contains("/online/") || lower.contains("/webtoon/") || lower.contains("/wp-manga/"))) {
-                                                    pagesOut.add(ReaderPage(pageNumber = pagesOut.size + 1, imageUrl = u))
-                                                }
+                                            val chHtml = readBoundedBody(chResp.body)
+                                            val pagesOut = extractHtmlImagePages(chHtml, "https://manga18fx.com") { lower ->
+                                                lower.contains("/online/") || lower.contains("/webtoon/") || lower.contains("/wp-manga/")
                                             }
                                             if (pagesOut.isNotEmpty()) return@withContext pagesOut
                                         }
@@ -1364,6 +1590,7 @@ class MangaRepository(context: Context) {
                         .url(url)
                         .header("User-Agent", webViewUserAgent)
                         .header("Referer", "https://toonily.com/")
+                        .header("Cookie", "toonily-mature=1")
                         .build()
                     httpClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
@@ -1557,9 +1784,12 @@ class MangaRepository(context: Context) {
                                 val cleanText = rawText.replace(Regex("\\s+"), " ").replace(Regex("Last Read.*", RegexOption.IGNORE_CASE), "").trim()
                                 val numMatch = Regex("(?:Chapter|Ch\\.?|Episode|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(cleanText)
                                     ?: Regex("([0-9.]+)").find(cleanText)
-                                val chNum = numMatch?.groupValues?.get(1) ?: "1"
+                                val parsedNum = numMatch?.groupValues?.getOrNull(1)
+                                val chNum = parsedNum ?: "1"
 
-                                chCacheMap[chNum] = chapId
+                                if (!parsedNum.isNullOrBlank()) {
+                                    chCacheMap[parsedNum] = chapId
+                                }
 
                                 val isDuplicate = cleanText.equals("Chapter $chNum", ignoreCase = true) ||
                                                   cleanText.equals("Episode $chNum", ignoreCase = true) ||
@@ -1692,6 +1922,53 @@ class MangaRepository(context: Context) {
         return ""
     }
 
+    private fun extractHtmlImagePages(
+        scanHtml: String,
+        baseOrigin: String,
+        filterPredicate: (String) -> Boolean
+    ): List<ReaderPage> {
+        val imgMatcher = Pattern.compile("<img\\b([^>]+)>", Pattern.CASE_INSENSITIVE).matcher(scanHtml)
+        val pages = mutableListOf<ReaderPage>()
+        val seen = mutableSetOf<String>()
+        while (imgMatcher.find()) {
+            val attrs = imgMatcher.group(1).orEmpty()
+            val rawSrc = extractBestImgUrlFromTag(attrs, baseOrigin)
+            if (rawSrc.isBlank()) continue
+            val lower = rawSrc.lowercase()
+            if (lower.contains("logo") || lower.contains("favicon") || lower.contains("avatar") ||
+                lower.contains("banner") || lower.contains("spinner") || lower.contains("1x1") ||
+                lower.contains("/themes/")
+            ) continue
+            if (filterPredicate(lower) && seen.add(rawSrc)) {
+                pages.add(ReaderPage(pageNumber = pages.size + 1, imageUrl = rawSrc))
+            }
+        }
+        return pages
+    }
+
+    private fun readBoundedBody(body: ResponseBody?, maxBytes: Int = MAX_TEXT_RESPONSE_BYTES): String {
+        if (body == null) return ""
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes) return ""
+        return try {
+            body.byteStream().use { input ->
+                val buf = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n == -1) break
+                    total += n
+                    if (total > maxBytes) break
+                    out.write(buf, 0, n)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun extractOrigin(url: String): String {
         return try {
             val u = URL(url)
@@ -1721,86 +1998,21 @@ class MangaRepository(context: Context) {
         return if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
     }
 
-    private fun resolveImageReferer(url: String): String {
-        return when {
-            url.contains("mangakatana.com", ignoreCase = true) -> "https://mangakatana.com/"
-            url.contains("lowee.us", ignoreCase = true) ||
-                url.contains("compsci88.com", ignoreCase = true) ||
-                url.contains("planeptune", ignoreCase = true) ||
-                url.contains("lastation", ignoreCase = true) ||
-                url.contains("weebcentral.com", ignoreCase = true) -> "https://weebcentral.com/"
-            url.contains("mangadex.org", ignoreCase = true) ||
-                url.contains("mangadex.network", ignoreCase = true) -> "https://mangadex.org/"
-            url.contains("mangapill.com", ignoreCase = true) ||
-                url.contains("readdetectiveconan.com", ignoreCase = true) -> "https://mangapill.com/"
-            url.contains("asuracomic", ignoreCase = true) ||
-                url.contains("asurascans", ignoreCase = true) -> "https://asurascans.com/"
-            url.contains("afortunetellingprincess.com", ignoreCase = true) -> "https://afortunetellingprincess.com/"
-            url.contains("kingofshojo.com", ignoreCase = true) -> "https://kingofshojo.com/"
-            url.contains("readsololeveling.org", ignoreCase = true) -> "https://readsololeveling.org/"
-            url.contains("manga18fx.com", ignoreCase = true) -> "https://manga18fx.com/"
-            url.contains("kakamanga.com", ignoreCase = true) ||
-                url.contains("2xstorage", ignoreCase = true) ||
-                url.contains("chapmanganato.com", ignoreCase = true) ||
-                url.contains("mangakakalot.com", ignoreCase = true) -> "https://www.kakamanga.com/"
-            url.contains("nhentai.to", ignoreCase = true) ||
-                url.contains("supercdn.site", ignoreCase = true) -> "https://nhentai.to/"
-            url.contains("nhentai.xxx", ignoreCase = true) ||
-                url.contains("nhentaimg.com", ignoreCase = true) -> "https://nhentai.xxx/"
-            url.contains("nhentai", ignoreCase = true) -> "https://nhentai.net/"
-            url.contains("toonily", ignoreCase = true) ||
-                url.contains("tnlycdn", ignoreCase = true) -> "https://toonily.com/"
-            url.contains("hiperdex", ignoreCase = true) -> "https://hiperdex.com/"
-            url.contains("pornwa.club", ignoreCase = true) ||
-                url.contains("manhwa18.net", ignoreCase = true) -> "https://manhwa18.net/"
-            url.contains("pornwa.us", ignoreCase = true) -> "https://manhwa18.com/"
-            url.contains("manhwa18.cc", ignoreCase = true) -> "https://manhwa18.cc/"
-            url.contains("manhwa18", ignoreCase = true) -> "https://manhwa18.com/"
-            url.contains("doujindesu", ignoreCase = true) -> "https://doujindesu.tv/"
-            url.contains("manytoon", ignoreCase = true) -> "https://manytoon.com/"
-            url.contains("hentairead", ignoreCase = true) -> "https://hentairead.com/"
-            url.contains("asmhentai", ignoreCase = true) -> "https://asmhentai.com/"
-            url.contains("hentaifox", ignoreCase = true) -> "https://hentaifox.com/"
-            url.contains("imhentai", ignoreCase = true) -> "https://imhentai.xxx/"
-            url.contains("allporncomic", ignoreCase = true) -> "https://allporncomic.com/"
-            url.contains("e-hentai", ignoreCase = true) ||
-                url.contains("ehgt.org", ignoreCase = true) ||
-                url.contains("hath.network", ignoreCase = true) -> "https://e-hentai.org/"
-            else -> extractOrigin(url).ifBlank { "https://mangakatana.com/" }
-        }
-    }
-
-    private fun hasImageMagicBytes(bytes: ByteArray): Boolean {
-        val isJpeg = bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
-        val isPng = bytes.size >= 4 &&
-            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
-            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
-        val isWebp = bytes.size >= 12 &&
-            bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() &&
-            bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() &&
-            bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() &&
-            bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
-        val isGif = bytes.size >= 3 &&
-            bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte()
-        return isJpeg || isPng || isWebp || isGif
-    }
-
-    private fun detectImageMimeType(url: String, rawContentType: String, bytes: ByteArray): String {
-        if (rawContentType.startsWith("image/", ignoreCase = true) &&
-            !rawContentType.contains("octet-stream", ignoreCase = true)
+    private fun resolveValidatedReferer(rawUrl: String, refererHint: String): String {
+        val cleanHint = refererHint.trim()
+        return if (cleanHint.isNotBlank() &&
+            !cleanHint.equals("null", ignoreCase = true) &&
+            !cleanHint.equals("undefined", ignoreCase = true)
         ) {
-            return rawContentType
-        }
-        return when {
-            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
-            bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> "image/png"
-            bytes.size >= 12 && bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() -> "image/webp"
-            bytes.size >= 3 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte() -> "image/gif"
-            url.contains(".png", ignoreCase = true) -> "image/png"
-            url.contains(".webp", ignoreCase = true) -> "image/webp"
-            url.contains(".gif", ignoreCase = true) -> "image/gif"
-            url.contains(".svg", ignoreCase = true) -> "image/svg+xml"
-            else -> "image/jpeg"
+            if (cleanHint.startsWith("http://", ignoreCase = true) ||
+                cleanHint.startsWith("https://", ignoreCase = true)
+            ) {
+                cleanHint
+            } else {
+                "https://$cleanHint/"
+            }
+        } else {
+            resolveImageReferer(rawUrl)
         }
     }
 
@@ -1811,28 +2023,11 @@ class MangaRepository(context: Context) {
     ): ImagePayload? {
         return try {
             val url = unwrapProxyImageUrl(rawUrl)
-            if (!url.startsWith("http://", ignoreCase = true) &&
-                !url.startsWith("https://", ignoreCase = true)
-            ) {
+            if (!isSafePublicHttpUrl(url, allowLocalhost = false)) {
                 return null
             }
 
-            val cleanHint = refererHint.trim()
-            val referer = if (cleanHint.isNotBlank() &&
-                !cleanHint.equals("null", ignoreCase = true) &&
-                !cleanHint.equals("undefined", ignoreCase = true)
-            ) {
-                if (cleanHint.startsWith("http://", ignoreCase = true) ||
-                    cleanHint.startsWith("https://", ignoreCase = true)
-                ) {
-                    cleanHint
-                } else {
-                    "https://$cleanHint/"
-                }
-            } else {
-                resolveImageReferer(url)
-            }
-
+            val referer = resolveValidatedReferer(url, refererHint)
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("Referer", referer)
@@ -1910,14 +2105,12 @@ class MangaRepository(context: Context) {
     ): String {
         val trimmed = rawUrl.trim()
         val result = JSONObject()
-        if (!trimmed.startsWith("http://", ignoreCase = true) &&
-            !trimmed.startsWith("https://", ignoreCase = true)
-        ) {
+        if (!isSafePublicHttpUrl(trimmed, allowLocalhost = false)) {
             result.put("ok", false)
             result.put("status", 0)
             result.put("cloudflareBlocked", false)
             result.put("body", "")
-            result.put("error", "Invalid URL scheme")
+            result.put("error", "URL rejected by security policy")
             return result.toString()
         }
 
@@ -1928,6 +2121,10 @@ class MangaRepository(context: Context) {
                 .header("User-Agent", requestUserAgent(trimmed))
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
+
+            if (trimmed.contains("toonily.com", ignoreCase = true)) {
+                reqBuilder.header("Cookie", "toonily-mature=1")
+            }
 
             val effectiveReferer = refererHint.ifBlank { extractOrigin(trimmed) }
             if (effectiveReferer.isNotBlank()) {
@@ -1941,7 +2138,7 @@ class MangaRepository(context: Context) {
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val status = response.code
-                val respBody = response.body?.string().orEmpty()
+                val respBody = readBoundedBody(response.body)
                 val blocked = isCloudflareBlocked(status, respBody)
                 result.put("ok", response.isSuccessful && !blocked)
                 result.put("status", status)
@@ -1967,9 +2164,7 @@ class MangaRepository(context: Context) {
 
     fun fetchHtmlDirect(url: String): String {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("http://", ignoreCase = true) &&
-            !trimmed.startsWith("https://", ignoreCase = true)
-        ) {
+        if (!isSafePublicHttpUrl(trimmed, allowLocalhost = false)) {
             return ""
         }
         return try {
@@ -1980,13 +2175,17 @@ class MangaRepository(context: Context) {
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
 
+            if (trimmed.contains("toonily.com", ignoreCase = true)) {
+                reqBuilder.header("Cookie", "toonily-mature=1")
+            }
+
             val origin = extractOrigin(trimmed)
             if (origin.isNotBlank()) {
                 reqBuilder.header("Referer", origin)
             }
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                val body = response.body?.string().orEmpty()
+                val body = readBoundedBody(response.body)
                 if (response.isSuccessful && !isCloudflareBlocked(response.code, body)) {
                     body
                 } else {
@@ -2008,39 +2207,129 @@ class MangaRepository(context: Context) {
     }
 
     /**
-     * Intercepts and streams images with verified Referer and User-Agent headers.
-     * Guarantees 100% reliable image delivery, proper binary MIME types (never application/octet-stream),
-     * and null character encoding so Android's Chromium WebView decodes pages flawlessly.
+     * Intercepts and directly streams images without multi-MB ByteArray buffering,
+     * verifying magic bytes/MIME types and releasing connections & permits deterministically on close().
      */
     fun fetchImageStream(url: String, hostHint: String? = null): WebResourceResponse? {
-        imageStreamSemaphore.acquire()
-        val payload = try {
-            fetchImageBytes(
-                rawUrl = url,
-                refererHint = hostHint.orEmpty(),
-                maxBytes = MAX_STREAM_IMAGE_BYTES
+        val resolvedUrl = unwrapProxyImageUrl(url)
+        if (!isSafePublicHttpUrl(resolvedUrl, allowLocalhost = false)) return null
+        val acquired = try {
+            imageStreamSemaphore.tryAcquire(12, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) return null
+
+        val cleanedUp = AtomicBoolean(false)
+        var response: okhttp3.Response? = null
+        val releaseAll = {
+            if (cleanedUp.compareAndSet(false, true)) {
+                try {
+                    response?.close()
+                } catch (_: Exception) {}
+                imageStreamSemaphore.release()
+            }
+        }
+
+        try {
+            val referer = resolveValidatedReferer(resolvedUrl, hostHint.orEmpty())
+            val req = Request.Builder()
+                .url(resolvedUrl)
+                .header("Referer", referer)
+                .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+                .header("User-Agent", requestUserAgent(resolvedUrl))
+                .build()
+
+            response = httpClient.newCall(req).execute()
+            val respBody = response.body
+            if (!response.isSuccessful || respBody == null) {
+                releaseAll()
+                return null
+            }
+
+            val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
+            if (contentLength > MAX_STREAM_IMAGE_BYTES) {
+                releaseAll()
+                return null
+            }
+
+            val rawStream = respBody.byteStream()
+            val peekBuf = ByteArray(64)
+            var peekLen = 0
+            while (peekLen < peekBuf.size) {
+                val n = rawStream.read(peekBuf, peekLen, peekBuf.size - peekLen)
+                if (n == -1) break
+                peekLen += n
+            }
+            if (peekLen == 0) {
+                releaseAll()
+                return null
+            }
+
+            val rawContentType = response.header("Content-Type")?.substringBefore(";")?.trim().orEmpty()
+            if (!rawContentType.startsWith("image/", ignoreCase = true) && !hasImageMagicBytes(peekBuf, peekLen)) {
+                if (rawContentType.startsWith("text/", ignoreCase = true) ||
+                    rawContentType.contains("json", ignoreCase = true) ||
+                    rawContentType.contains("javascript", ignoreCase = true) ||
+                    rawContentType.contains("xml", ignoreCase = true)
+                ) {
+                    releaseAll()
+                    return null
+                }
+            }
+
+            val mimeType = detectImageMimeType(resolvedUrl, rawContentType, peekBuf, peekLen)
+            val combinedStream = SequenceInputStream(ByteArrayInputStream(peekBuf, 0, peekLen), rawStream)
+            val boundedClosingStream = object : FilterInputStream(combinedStream) {
+                private var totalBytesRead = 0L
+
+                override fun read(): Int {
+                    if (totalBytesRead >= MAX_STREAM_IMAGE_BYTES) return -1
+                    val b = super.read()
+                    if (b != -1) totalBytesRead++
+                    return b
+                }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    val remaining = (MAX_STREAM_IMAGE_BYTES - totalBytesRead).toInt()
+                    if (remaining <= 0) return -1
+                    val n = super.read(b, off, minOf(len, remaining))
+                    if (n > 0) totalBytesRead += n
+                    return n
+                }
+
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        releaseAll()
+                    }
+                }
+            }
+
+            val headers = HashMap<String, String>(5).apply {
+                put("Access-Control-Allow-Origin", "*")
+                put("Access-Control-Allow-Methods", "GET, OPTIONS")
+                put("Cache-Control", "public, max-age=604800")
+                put("Content-Type", mimeType)
+                if (contentLength > 0) {
+                    put("Content-Length", contentLength.toString())
+                }
+            }
+
+            return WebResourceResponse(
+                mimeType,
+                null,
+                200,
+                "OK",
+                headers,
+                boundedClosingStream
             )
-        } finally {
-            imageStreamSemaphore.release()
-        } ?: return null
-
-        val headers = mapOf(
-            "Access-Control-Allow-Origin" to "*",
-            "Access-Control-Allow-Methods" to "GET, OPTIONS",
-            "Cache-Control" to "public, max-age=604800",
-            "Content-Type" to payload.mimeType,
-            "Content-Length" to payload.bytes.size.toString()
-        )
-
-        // IMPORTANT: encoding must be null for binary image types in WebResourceResponse
-        return WebResourceResponse(
-            payload.mimeType,
-            null,
-            200,
-            "OK",
-            headers,
-            ByteArrayInputStream(payload.bytes)
-        )
+        } catch (_: Exception) {
+            releaseAll()
+            return null
+        }
     }
 
     private fun ensureToonilyMatureCookie(url: String) {
@@ -2050,7 +2339,6 @@ class MangaRepository(context: Context) {
             val existing = cm.getCookie("https://toonily.com").orEmpty()
             if (!existing.contains("toonily-mature=")) {
                 cm.setCookie("https://toonily.com", "toonily-mature=1; path=/")
-                cm.flush()
             }
         } catch (_: Exception) {}
     }
@@ -2116,29 +2404,10 @@ class MangaRepository(context: Context) {
         val containerMatch = Pattern.compile("<div[^>]+class=[\"'][^\"']*(?:reading-content|page-break|chapter-content|wp-manga-chapter)[^\"']*[\"'][^>]*>([\\s\\S]{0,160000})", Pattern.CASE_INSENSITIVE).matcher(html)
         val scanHtml = if (containerMatch.find()) containerMatch.group(1).orEmpty() else html
         val hasContainer = scanHtml != html
-        val imgMatcher = Pattern.compile("<img\\b([^>]+)>", Pattern.CASE_INSENSITIVE).matcher(scanHtml)
-        val pages = mutableListOf<ReaderPage>()
-        val seen = mutableSetOf<String>()
-        while (imgMatcher.find()) {
-            val attrs = imgMatcher.group(1).orEmpty()
-            val srcMatch = Regex("\\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(attrs)
-                ?: Regex("\\b(?:data-srcset|srcset)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(attrs)
-            var rawSrc = srcMatch?.groupValues?.getOrNull(1).orEmpty().split(",").firstOrNull()?.trim()?.split(Regex("\\s+"))?.firstOrNull().orEmpty()
-            if (rawSrc.isBlank() || rawSrc.startsWith("data:", true)) continue
-            if (rawSrc.startsWith("//")) rawSrc = "https:$rawSrc"
-            else if (rawSrc.startsWith("/")) {
-                val origin = extractOrigin(baseUrl).ifBlank { "https://toonily.com" }.trimEnd('/')
-                rawSrc = "$origin$rawSrc"
-            }
-            val lower = rawSrc.lowercase()
-            if (lower.contains("logo") || lower.contains("favicon") || lower.contains("avatar") || lower.contains("banner") || lower.contains("spinner") || lower.contains("1x1") || lower.contains("/themes/")) continue
-            if (hasContainer || lower.contains("tnlycdn") || Regex("\\.(jpg|jpeg|png|webp|avif)").containsMatchIn(lower)) {
-                if (seen.add(rawSrc)) {
-                    pages.add(ReaderPage(pageNumber = pages.size + 1, imageUrl = rawSrc))
-                }
-            }
+        val baseOrigin = extractOrigin(baseUrl).ifBlank { "https://toonily.com" }
+        return extractHtmlImagePages(scanHtml, baseOrigin) { lower ->
+            hasContainer || lower.contains("tnlycdn") || Regex("\\.(jpg|jpeg|png|webp|avif)").containsMatchIn(lower)
         }
-        return pages
     }
 
     // --- Local Persistence for Bookmarks (No server needed) ---

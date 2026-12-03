@@ -1,12 +1,16 @@
 package com.example.kuroneko
 
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
@@ -14,8 +18,11 @@ import android.widget.Toast
 import com.example.kuroneko.data.MangaRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 
 class AndroidBridge(
     private val context: Context,
@@ -25,7 +32,9 @@ class AndroidBridge(
     fun getChapterPages(mangaId: String, chapterId: String, chNum: String, title: String): String {
         return runBlocking(Dispatchers.IO) {
             try {
-                val pages = repository.getChapterPages(mangaId, chapterId, chNum, title)
+                val pages = withTimeoutOrNull(45_000L) {
+                    repository.getChapterPages(mangaId, chapterId, chNum, title)
+                } ?: throw IllegalStateException("Chapter request timed out")
                 val json = JSONObject()
                 json.put("chapterId", chapterId)
                 json.put("totalPages", pages.size)
@@ -54,8 +63,10 @@ class AndroidBridge(
     fun getLiveMangaDetails(mangaId: String, title: String): String {
         return runBlocking(Dispatchers.IO) {
             try {
-                repository.getLiveMangaDetails(mangaId, title)
-            } catch (e: Exception) {
+                withTimeoutOrNull(35_000L) {
+                    repository.getLiveMangaDetails(mangaId, title)
+                }.orEmpty()
+            } catch (_: Exception) {
                 ""
             }
         }
@@ -66,8 +77,10 @@ class AndroidBridge(
         if (url.isBlank()) return ""
         return runBlocking(Dispatchers.IO) {
             try {
-                repository.fetchHtmlDirect(url)
-            } catch (e: Exception) {
+                withTimeoutOrNull(30_000L) {
+                    repository.fetchHtmlDirect(url)
+                }.orEmpty()
+            } catch (_: Exception) {
                 ""
             }
         }
@@ -93,13 +106,21 @@ class AndroidBridge(
         }
         return runBlocking(Dispatchers.IO) {
             try {
-                repository.fetchNetworkResponse(
-                    rawUrl = targetUrl,
-                    method = method?.trim().orEmpty().ifBlank { "GET" },
-                    refererHint = referer?.trim().orEmpty(),
-                    bodyStr = body.orEmpty(),
-                    contentType = contentType?.trim().orEmpty()
-                )
+                withTimeoutOrNull(35_000L) {
+                    repository.fetchNetworkResponse(
+                        rawUrl = targetUrl,
+                        method = method?.trim().orEmpty().ifBlank { "GET" },
+                        refererHint = referer?.trim().orEmpty(),
+                        bodyStr = body.orEmpty(),
+                        contentType = contentType?.trim().orEmpty()
+                    )
+                } ?: JSONObject().apply {
+                    put("ok", false)
+                    put("status", 0)
+                    put("cloudflareBlocked", false)
+                    put("body", "")
+                    put("error", "Native request timed out")
+                }.toString()
             } catch (e: Exception) {
                 JSONObject().apply {
                     put("ok", false)
@@ -136,10 +157,59 @@ class AndroidBridge(
         if (targetUrl.isBlank()) return ""
         return runBlocking(Dispatchers.IO) {
             try {
-                repository.fetchImageDataUri(targetUrl, referer.orEmpty())
-            } catch (e: Exception) {
+                withTimeoutOrNull(30_000L) {
+                    repository.fetchImageDataUri(targetUrl, referer.orEmpty())
+                }.orEmpty()
+            } catch (_: Exception) {
                 ""
             }
+        }
+    }
+
+    @JavascriptInterface
+    fun saveTextFile(fileName: String?, mimeType: String?, content: String?): Boolean {
+        val payload = content ?: return false
+        if (payload.length > 25 * 1024 * 1024) return false
+        val safeName = sanitizeFileName(fileName?.trim().orEmpty().ifBlank { "kuroneko_backup.json" })
+        val resolvedMime = mimeType?.trim().orEmpty().ifBlank { "application/json" }
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(context, "Saved $safeName to Downloads", Toast.LENGTH_SHORT).show()
+                    }
+                    return true
+                }
+            }
+
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, safeName)
+            FileOutputStream(outFile).use { out ->
+                out.write(bytes)
+            }
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, "Saved ${outFile.name}", Toast.LENGTH_SHORT).show()
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -205,7 +275,7 @@ class AndroidBridge(
             userAgent: String? = null
         ): Boolean {
             val trimmedUrl = url.trim()
-            if (trimmedUrl.isBlank()) return false
+            if (!MangaRepository.isSafePublicHttpUrl(trimmedUrl, allowLocalhost = true)) return false
 
             val urlPathName = try {
                 Uri.parse(trimmedUrl).lastPathSegment?.takeIf { it.contains('.') }
@@ -222,36 +292,52 @@ class AndroidBridge(
             val mimeType = inferMimeType(trimmedUrl, guessedName, preliminaryMime)
             val safeName = sanitizeFileName(guessedName)
 
-            val isHttp = trimmedUrl.startsWith("http://", ignoreCase = true) ||
-                trimmedUrl.startsWith("https://", ignoreCase = true)
-
-            if (!isHttp) {
-                return false
+            val buildRequest = { useAppDir: Boolean ->
+                DownloadManager.Request(Uri.parse(trimmedUrl)).apply {
+                    setTitle(safeName)
+                    setDescription("Downloading via KuroNeko")
+                    setMimeType(mimeType)
+                    if (!userAgent.isNullOrBlank()) {
+                        addRequestHeader("User-Agent", userAgent)
+                    }
+                    try {
+                        val cookies = CookieManager.getInstance().getCookie(trimmedUrl)
+                        if (!cookies.isNullOrBlank()) {
+                            addRequestHeader("Cookie", cookies)
+                        }
+                    } catch (_: Exception) {}
+                    val referer = MangaRepository.resolveImageReferer(trimmedUrl)
+                    if (referer.isNotBlank()) {
+                        addRequestHeader("Referer", referer)
+                    }
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    if (useAppDir) {
+                        setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, safeName)
+                    } else {
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
+                    }
+                    setAllowedOverMetered(true)
+                    setAllowedOverRoaming(true)
+                }
             }
 
             try {
                 val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
                 if (dm != null) {
-                    val req = DownloadManager.Request(Uri.parse(trimmedUrl)).apply {
-                        setTitle(safeName)
-                        setDescription("Downloading via KuroNeko")
-                        setMimeType(mimeType)
-                        if (!userAgent.isNullOrBlank()) {
-                            addRequestHeader("User-Agent", userAgent)
-                        }
-                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
-                        setAllowedOverMetered(true)
-                        setAllowedOverRoaming(true)
+                    try {
+                        dm.enqueue(buildRequest(false))
+                    } catch (_: SecurityException) {
+                        dm.enqueue(buildRequest(true))
+                    } catch (_: IllegalStateException) {
+                        dm.enqueue(buildRequest(true))
                     }
-                    dm.enqueue(req)
                     Handler(Looper.getMainLooper()).post {
                         Toast.makeText(context, "Downloading $safeName", Toast.LENGTH_SHORT).show()
                     }
                     return true
                 }
             } catch (_: Exception) {
-                // Fall back to external browser below for http(s) URLs only
+                // Fall back to external browser below for safe http(s) URLs only
             }
 
             return try {
