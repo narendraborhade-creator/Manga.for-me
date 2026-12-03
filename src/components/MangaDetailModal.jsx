@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   X, 
   Play, 
@@ -370,8 +370,8 @@ export default function MangaDetailModal({
             isNsfw: Boolean(data.isNsfw || preview?.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW' || /^(m18|manga18|manga18fx|toonily|ext):/i.test(String(currentId))),
           };
           setManga(mergedData);
+          const sortDir = chapterSortRef.current;
           if (mergedData.chapters && Array.isArray(mergedData.chapters) && mergedData.chapters.length > 0) {
-            const sortDir = chapterSortRef.current;
             const uniqueChapters = deduplicateChapters(mergedData.chapters);
             const sorted = uniqueChapters.sort((a, b) => {
               const numA = parseFloat(a.chapter);
@@ -386,7 +386,7 @@ export default function MangaDetailModal({
             setChapters(sorted);
           } else if (!forceRefresh && !mergedData.cloudflareBlocked && !mergedData.error && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
             // Auto-heal once only when not already explicitly blocked/errored and online
-            loadMangaData(true, currentId);
+            loadMangaDataRef.current?.(true, currentId);
             return;
           } else {
             const offlineMap = getDownloadedChaptersForManga(currentId) || {};
