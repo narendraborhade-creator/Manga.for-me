@@ -3,6 +3,8 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { parseBoundedLimit } from './server/htmlUtils.js'
+import { isAllowedRepoHost, safeFetchWithRedirectGuard } from './server/ssrfGuard.js'
 import { 
   getPopularManga, 
   searchManga, 
@@ -21,19 +23,26 @@ import {
   getToonilyChapterPages
 } from './server/toonilyProvider.js'
 
-// In-memory sliding window rate limiter (120 requests per 10 seconds per IP)
+// Bounded in-memory sliding window rate limiter (120 requests per 10 seconds per socket IP)
 const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW_MS = 10000;
 const MAX_REQUESTS_PER_WINDOW = 120;
+const MAX_RATE_LIMIT_KEYS = 2000;
 
 function checkRateLimit(ip) {
   const now = Date.now();
-  let timestamps = rateLimitMap.get(ip) || [];
-  timestamps = timestamps.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
+  let timestamps = (rateLimitMap.get(ip) || []).filter(t => now - t < RATE_LIMIT_WINDOW_MS);
   if (timestamps.length >= MAX_REQUESTS_PER_WINDOW) {
+    rateLimitMap.set(ip, timestamps);
     return false;
   }
   timestamps.push(now);
+  if (rateLimitMap.has(ip)) rateLimitMap.delete(ip);
+  while (rateLimitMap.size >= MAX_RATE_LIMIT_KEYS) {
+    const oldestIp = rateLimitMap.keys().next().value;
+    if (!oldestIp) break;
+    rateLimitMap.delete(oldestIp);
+  }
   rateLimitMap.set(ip, timestamps);
   return true;
 }
@@ -62,10 +71,11 @@ function mangaApiPlugin() {
           return;
         }
 
-        // 3. Sliding Window Rate Limiting
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+        // 3. Sliding Window Rate Limiting (key by socket address, not spoofable X-Forwarded-For)
+        const clientIp = req.socket?.remoteAddress || '127.0.0.1';
         if (!checkRateLimit(clientIp)) {
           res.statusCode = 429;
+          res.setHeader('Content-Type', 'application/json');
           res.setHeader('Retry-After', '5');
           res.end(JSON.stringify({ error: 'Too Many Requests. Please slow down.' }));
           return;
@@ -89,7 +99,7 @@ function mangaApiPlugin() {
 
       if (pathname === '/api/manga/news') {
         const title = (urlObj.searchParams.get('title') || '').slice(0, 200);
-        const limit = Math.min(parseInt(urlObj.searchParams.get('limit') || '12', 10), 30);
+        const limit = parseBoundedLimit(urlObj.searchParams.get('limit'), 12, 1, 30);
         const news = await getMangaNews(title, limit);
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(news));
@@ -100,7 +110,7 @@ function mangaApiPlugin() {
         const id = (urlObj.searchParams.get('id') || '').slice(0, 150);
         const genresRaw = (urlObj.searchParams.get('genres') || '').slice(0, 200);
         const genres = genresRaw ? genresRaw.split(',').map(g => g.trim()).filter(Boolean) : [];
-        const limit = Math.min(parseInt(urlObj.searchParams.get('limit') || '8', 10), 30);
+        const limit = parseBoundedLimit(urlObj.searchParams.get('limit'), 8, 1, 30);
         const recommendations = await getMangaRecommendations(id, genres, limit);
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ recommendations }));
@@ -131,28 +141,30 @@ function mangaApiPlugin() {
         const repoUrl = urlObj.searchParams.get('url');
         if (!repoUrl || !isValidProxyTarget(repoUrl)) {
           res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ error: 'Invalid repository destination' }));
           return;
         }
+        if (!isAllowedRepoHost(repoUrl)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Forbidden: Repository host is not allowlisted' }));
+          return;
+        }
         try {
-          const parsed = new URL(repoUrl);
-          const host = parsed.hostname.toLowerCase();
-          const isAllowed = host === 'raw.githubusercontent.com' || host === 'cdn.jsdelivr.net' || host.endsWith('.github.io');
-          if (!isAllowed) {
-            res.statusCode = 403;
-            res.end(JSON.stringify({ error: 'Forbidden: Repository host is not allowlisted' }));
-            return;
-          }
-          const repoRes = await fetch(repoUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-          });
+          const repoRes = await safeFetchWithRedirectGuard(
+            repoUrl,
+            { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } },
+            { timeoutMs: 9000, maxRedirects: 3, allowHostFn: isAllowedRepoHost }
+          );
           if (!repoRes.ok) throw new Error(`HTTP ${repoRes.status}`);
           const data = await repoRes.json();
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Cache-Control', 'public, max-age=900');
           res.end(JSON.stringify(data));
-        } catch (_err) {
+        } catch {
           res.statusCode = 502;
+          res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ error: 'Failed to retrieve repository index' }));
         }
         return;
@@ -196,22 +208,30 @@ function mangaApiPlugin() {
 
       if (pathname === '/api/image-proxy') {
         const targetUrl = urlObj.searchParams.get('url');
-        if (targetUrl) {
-          if (!isValidProxyTarget(targetUrl)) {
-            res.statusCode = 403;
-            res.end(JSON.stringify({ error: 'Forbidden: Invalid proxy destination' }));
-            return;
-          }
-          await proxyImage(targetUrl, res);
+        if (!targetUrl) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Missing image url parameter' }));
           return;
         }
+        if (!isValidProxyTarget(targetUrl)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Forbidden: Invalid proxy destination' }));
+          return;
+        }
+        await proxyImage(targetUrl, res);
+        return;
       }
 
       next();
     } catch (err) {
       console.error('API Error:', err);
-      res.statusCode = 500;
-      res.end(JSON.stringify({ error: err.message }));
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
+      }
     }
   };
 

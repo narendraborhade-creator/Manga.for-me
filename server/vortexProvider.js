@@ -336,9 +336,12 @@ export async function getVortexDetails(slug, bypassCache = false) {
  * Get Chapter Pages from Vortex Scans
  */
 export async function getVortexChapterPages(chapterId) {
-  const parts = chapterId.replace(/^vortex_ch:/, '').split(':');
-  const slug = decodeHtml(parts[0]);
-  const chNum = parts[1];
+  const parts = String(chapterId || '').replace(/^vortex_ch:|^vortex:/, '').split(':');
+  const slug = decodeHtml(parts[0] || '');
+  const chNum = parts[1] || '';
+  if (!slug || !chNum) {
+    return { chapterId, totalPages: 0, pages: [] };
+  }
 
   const cacheKey = `vortex_pages_${slug}_${chNum}`;
   const cached = getCached(cacheKey);

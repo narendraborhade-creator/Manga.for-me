@@ -100,8 +100,8 @@ export function cleanTitle(raw) {
     }
   }
 
-  // Normalize excessive dashes or underscores if it was a slug
-  if (t.includes('-') && !t.includes(' ')) {
+  // Normalize dashed URL slugs (keep real hyphenated titles like "D.Gray-man" and "Yu-Gi-Oh!")
+  if (t.includes('-') && !t.includes(' ') && (t === t.toLowerCase() || ((t.match(/-/g) || []).length >= 3 && !/[!?]/.test(t)))) {
     t = t.replace(/-/g, ' ');
   }
   t = t.replace(/\s+/g, ' ').trim();
@@ -183,18 +183,23 @@ export function deduplicateChapters(chapters) {
     result.push(ch);
   }
 
-  // Sort descending by chapter number: latest release at the top
+  // Sort descending by chapter number cleanly (numeric descending first, then deterministic string order)
   result.sort((a, b) => {
-    const numA = parseFloat(String(a.chapter || '').replace(/[^0-9.]/g, ''));
-    const numB = parseFloat(String(b.chapter || '').replace(/[^0-9.]/g, ''));
-    if (!isNaN(numA) && !isNaN(numB)) return numB - numA;
-    return 0;
+    const rawA = String(a.chapter || '').match(/([0-9]+(?:\.[0-9]+)?)/)?.[1] ?? '';
+    const rawB = String(b.chapter || '').match(/([0-9]+(?:\.[0-9]+)?)/)?.[1] ?? '';
+    const numA = rawA ? parseFloat(rawA) : NaN;
+    const numB = rawB ? parseFloat(rawB) : NaN;
+    const hasA = !Number.isNaN(numA);
+    const hasB = !Number.isNaN(numB);
+    if (hasA && hasB) return numB - numA;
+    if (hasA !== hasB) return hasB ? 1 : -1;
+    return String(b.chapter || b.title || '').localeCompare(String(a.chapter || a.title || ''));
   });
 
   return result;
 }
 
-export function getFallbackCover(title = 'Manga') {
+export function getFallbackCover(_title = 'Manga') {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600">
     <defs>
       <linearGradient id="cyberBg" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -323,4 +328,142 @@ export function isBlockedHtml(html = '', status = 200) {
     return true;
   }
   return (code === 403 || code === 503 || code === 429) && html.length < 24000;
+}
+
+/**
+ * Validate external/UI URLs safely across browser, Node, and Netlify runtimes.
+ * Allows only http(s) (optionally https-only), or raster data:image/* base64 payloads when opted in.
+ */
+export function sanitizeSafeUrl(rawUrl, { allowHttp = true, allowSafeImageData = false, baseUrl = '' } = {}) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if ((code >= 0 && code <= 31) || code === 127) return '';
+  }
+
+  if (allowSafeImageData && /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  try {
+    const normalizedInput = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+    const parsed = baseUrl ? new URL(normalizedInput, baseUrl) : new URL(normalizedInput);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'https:' || (allowHttp && proto === 'http:')) {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+/**
+ * Bounded LRU-ish / FIFO in-memory cache with per-entry TTL and hard cap.
+ */
+export function createBoundedCache({ maxEntries = 400, ttlMs = 15 * 60 * 1000 } = {}) {
+  const store = new Map();
+  return {
+    get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      if (Date.now() - entry.time > ttlMs) {
+        store.delete(key);
+        return null;
+      }
+      store.delete(key);
+      store.set(key, entry);
+      return entry.data;
+    },
+    set(key, data) {
+      if (data === undefined || data === null) return;
+      if (store.has(key)) store.delete(key);
+      while (store.size >= maxEntries) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey === undefined) break;
+        store.delete(oldestKey);
+      }
+      store.set(key, { data, time: Date.now() });
+    },
+    delete(key) {
+      return store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    },
+  };
+}
+
+/**
+ * Coerce query parameter arrays / non-strings into a single bounded string.
+ */
+export function firstParam(val, fallback = '') {
+  if (Array.isArray(val)) return String(val[0] ?? fallback);
+  if (val === undefined || val === null) return String(fallback);
+  return String(val);
+}
+
+export function parseBoundedLimit(raw, defaultVal = 12, minVal = 1, maxVal = 30) {
+  const str = firstParam(raw, '');
+  const n = parseInt(str, 10);
+  if (Number.isNaN(n)) return defaultVal;
+  return Math.min(Math.max(minVal, n), maxVal);
+}
+
+/**
+ * Verify a resolved or literal IPv4/IPv6 address is strictly public/routable.
+ */
+export function isPublicIpLiteral(rawIp = '') {
+  if (!rawIp || typeof rawIp !== 'string') return false;
+  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  if (!ip) return false;
+
+  // Handle IPv4-mapped IPv6 forms (::ffff:127.0.0.1 or ::ffff:7f00:1)
+  if (ip.includes(':')) {
+    const dottedMatch = ip.match(/^(?:.*:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (dottedMatch) {
+      return isPublicIpLiteral(dottedMatch[1]);
+    }
+    if (ip.startsWith('::ffff:')) {
+      const hexTail = ip.slice('::ffff:'.length).split(':');
+      if (hexTail.length === 2) {
+        const hi = parseInt(hexTail[0], 16);
+        const lo = parseInt(hexTail[1], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo) && hi <= 0xffff && lo <= 0xffff) {
+          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isPublicIpLiteral(ipv4);
+        }
+      }
+      return false;
+    }
+    if (ip === '::' || ip === '::1') return false;
+    if (/^fe[89ab][0-9a-f]?:/i.test(ip) || /^fe[89ab][0-9a-f]/i.test(ip)) return false; // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{0,2}:/i.test(ip)) return false; // fc00::/7 ULA
+    if (ip.startsWith('64:ff9b:') || ip.startsWith('100::')) return false; // NAT64 / Discard-Only
+    if (ip.startsWith('ff')) return false; // multicast
+    if (ip.startsWith('2001:db8:') || ip.startsWith('2001:0db8:')) return false; // documentation
+    return true;
+  }
+
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const o = [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10)];
+  if (o.some(n => Number.isNaN(n) || n < 0 || n > 255)) return false;
+  if (o[0] === 0 || o[0] === 10 || o[0] === 127) return false;
+  if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return false;
+  if (o[0] === 169 && o[1] === 254) return false;
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return false;
+  if (o[0] === 192 && o[1] === 168) return false;
+  if (o[0] === 192 && o[1] === 0 && (o[2] === 0 || o[2] === 2)) return false;
+  if (o[0] === 198 && (o[1] === 18 || o[1] === 19 || o[1] === 51)) return false;
+  if (o[0] === 203 && o[1] === 0 && o[2] === 113) return false;
+  if (o[0] >= 224) return false;
+  return true;
 }

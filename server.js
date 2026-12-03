@@ -2,6 +2,8 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { firstParam, parseBoundedLimit } from './server/htmlUtils.js';
+import { isAllowedRepoHost, safeFetchWithRedirectGuard } from './server/ssrfGuard.js';
 import { 
   getPopularManga, 
   searchManga, 
@@ -45,7 +47,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -54,7 +56,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const urlObj = new URL(req.url, 'http://localhost');
     const pathname = urlObj.pathname;
 
     // API Routes
@@ -66,7 +68,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/manga/search') {
-      const q = (urlObj.searchParams.get('q') || '').slice(0, 200);
+      const q = firstParam(urlObj.searchParams.get('q')).slice(0, 200);
       const list = await searchManga(q);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(list));
@@ -74,8 +76,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/manga/news') {
-      const title = (urlObj.searchParams.get('title') || '').slice(0, 200);
-      const limit = Math.min(parseInt(urlObj.searchParams.get('limit') || '12', 10), 30);
+      const title = firstParam(urlObj.searchParams.get('title')).slice(0, 200);
+      const limit = parseBoundedLimit(urlObj.searchParams.get('limit'), 12, 1, 30);
       const news = await getMangaNews(title, limit);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(news));
@@ -83,10 +85,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/manga/recommendations') {
-      const id = (urlObj.searchParams.get('id') || '').slice(0, 150);
-      const genresRaw = (urlObj.searchParams.get('genres') || '').slice(0, 200);
+      const id = firstParam(urlObj.searchParams.get('id')).slice(0, 150);
+      const genresRaw = firstParam(urlObj.searchParams.get('genres')).slice(0, 200);
       const genres = genresRaw ? genresRaw.split(',').map(g => g.trim()).filter(Boolean) : [];
-      const limit = Math.min(parseInt(urlObj.searchParams.get('limit') || '8', 10), 30);
+      const limit = parseBoundedLimit(urlObj.searchParams.get('limit'), 8, 1, 30);
       const recommendations = await getMangaRecommendations(id, genres, limit);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ recommendations }));
@@ -113,34 +115,35 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Mihon Extension Repository Proxy & Cache (Protected against SSRF)
+    // Mihon Extension Repository Proxy & Cache (Protected against SSRF & redirect bypass)
     if (pathname === '/api/extensions/repo') {
       const repoUrl = urlObj.searchParams.get('url');
       if (!repoUrl || !isValidProxyTarget(repoUrl)) {
         res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: 'Invalid repository destination' }));
         return;
       }
+      if (!isAllowedRepoHost(repoUrl)) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Forbidden: Repository host is not allowlisted' }));
+        return;
+      }
       try {
-        const parsed = new URL(repoUrl);
-        const host = parsed.hostname.toLowerCase();
-        const isAllowed = host === 'raw.githubusercontent.com' || host === 'cdn.jsdelivr.net' || host.endsWith('.github.io');
-        if (!isAllowed) {
-          res.statusCode = 403;
-          res.end(JSON.stringify({ error: 'Forbidden: Repository host is not allowlisted' }));
-          return;
-        }
-
-        const repoRes = await fetch(repoUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-        });
+        const repoRes = await safeFetchWithRedirectGuard(
+          repoUrl,
+          { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } },
+          { timeoutMs: 9000, maxRedirects: 3, allowHostFn: isAllowedRepoHost }
+        );
         if (!repoRes.ok) throw new Error(`HTTP ${repoRes.status}`);
         const data = await repoRes.json();
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Cache-Control', 'public, max-age=900'); // 15 mins
         res.end(JSON.stringify(data));
-      } catch (err) {
+      } catch {
         res.statusCode = 502;
+        res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ error: 'Failed to retrieve repository index' }));
       }
       return;
@@ -185,15 +188,20 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/image-proxy') {
       const targetUrl = urlObj.searchParams.get('url');
-      if (targetUrl) {
-        if (!isValidProxyTarget(targetUrl)) {
-          res.statusCode = 403;
-          res.end(JSON.stringify({ error: 'Forbidden: Invalid proxy destination' }));
-          return;
-        }
-        await proxyImage(targetUrl, res);
+      if (!targetUrl) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Missing image url parameter' }));
         return;
       }
+      if (!isValidProxyTarget(targetUrl)) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Forbidden: Invalid proxy destination' }));
+        return;
+      }
+      await proxyImage(targetUrl, res);
+      return;
     }
 
     // Safe Static Asset Resolution (Prevents Path Traversal CWE-22)
@@ -240,6 +248,7 @@ const server = http.createServer(async (req, res) => {
     console.error('Server error:', err);
     if (!res.headersSent) {
       res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ error: 'Internal Server Error' }));
     }
   }

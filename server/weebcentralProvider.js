@@ -1,5 +1,5 @@
 import { getWebtoonDetails, getWebtoonChapterPages, WEBTOON_CATALOG } from './webtoonProvider.js';
-import { decodeHtml, getFallbackCover } from './htmlUtils.js';
+import { decodeHtml } from './htmlUtils.js';
 
 // WeebCentral Multi-Source Provider (from Keiyoushi Extension ecosystem)
 // Provides access to over 15,000+ manga, manhwa, and manhua titles
@@ -37,14 +37,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
 function parseSeriesSlug(seriesId) {
   if (!seriesId) return '';
   return seriesId.replace(/^[0-9a-z]{20,32}-?/i, '').replace(/^[0-9]+-?/i, '');
-}
-
-function slugToTitle(slug) {
-  if (!slug) return 'Manga';
-  return slug
-    .split(/[-_]+/)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(' ');
 }
 
 // In-memory cache

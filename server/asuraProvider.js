@@ -301,10 +301,13 @@ export async function getAsuraDetails(slug, bypassCache = false) {
  */
 
 export async function getAsuraChapterPages(chapterId) {
-  const parts = chapterId.replace(/^asura_ch:|^asura:/, '').split(':');
-  const rawSlug = decodeHtml(parts[0]);
+  const parts = String(chapterId || '').replace(/^asura_ch:|^asura:/, '').split(':');
+  const rawSlug = decodeHtml(parts[0] || '');
   const slug = ASURA_SLUG_MAP[rawSlug] || ASURA_SLUG_MAP[rawSlug.toLowerCase()] || rawSlug;
-  const chNum = parts[1];
+  const chNum = parts[1] || '';
+  if (!slug || !chNum) {
+    return { chapterId, totalPages: 0, pages: [] };
+  }
 
   const cacheKey = `asura_pages_${slug}_${chNum}`;
   const cached = getCached(cacheKey);

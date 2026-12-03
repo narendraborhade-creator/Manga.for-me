@@ -10,25 +10,15 @@ const HEADERS = {
   'Referer': 'https://www.kakamanga.com/',
 };
 
-import { decodeHtml, cleanTitle, getFallbackCover } from './htmlUtils.js';
+import { decodeHtml, cleanTitle, getFallbackCover, createBoundedCache } from './htmlUtils.js';
+import { extractBestImgUrlFromTag } from './nsfwParsers.js';
 
 const BASE_URL = 'https://www.kakamanga.com';
 
-// In-memory cache
-const cache = new Map();
-const CACHE_TTL = 1000 * 60 * 15; // 15 minutes
-
-function getCached(key) {
-  const item = cache.get(key);
-  if (item && Date.now() - item.time < CACHE_TTL) {
-    return item.data;
-  }
-  return null;
-}
-
-function setCache(key, data) {
-  cache.set(key, { data, time: Date.now() });
-}
+// Bounded in-memory cache
+const cache = createBoundedCache({ maxEntries: 400, ttlMs: 15 * 60 * 1000 });
+function getCached(key) { return cache.get(key); }
+function setCache(key, data) { cache.set(key, data); }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -50,9 +40,8 @@ function parseKakalotList(html, { includeTotalChapters = false } = {}) {
 
   for (let i = 1; i < parts.length; i++) {
     const block = parts[i];
-    const linkMatch = block.match(/href="https:\/\/www\.kakamanga\.com\/manga\/([^"/]+)"/i) || block.match(/href="\/manga\/([^"/]+)"/i);
-    const dataSrcMatch = block.match(/<img[^>]+data-src="([^"]+)"/i);
-    const srcMatch = block.match(/<img[^>]+src="([^"]+)"/i);
+    const linkMatch = block.match(/href="(?:https?:\/\/(?:www\.)?kakamanga\.com)?\/manga\/([^"/?#]+)"/i);
+    const imgMatch = block.match(/<img\b([^>]*)>/i);
     const altMatch = block.match(/<img[^>]+alt="([^"]*)"/i);
 
     if (!linkMatch) continue;
@@ -61,10 +50,7 @@ function parseKakalotList(html, { includeTotalChapters = false } = {}) {
     seen.add(slug);
 
     let rawTitle = altMatch?.[1]?.trim() || slug.replace(/-/g, ' ');
-    const dataSrc = dataSrcMatch?.[1]?.trim() || '';
-    const src = srcMatch?.[1]?.trim() || '';
-    const candidateCover = (dataSrc.startsWith('http') ? dataSrc : '') || (src.startsWith('http') ? src : '');
-    let rawCover = candidateCover;
+    let rawCover = imgMatch ? extractBestImgUrlFromTag(imgMatch[1], BASE_URL) : '';
 
     if (!rawCover) {
       rawCover = `https://img-r1.2xstorage.com/thumb/${slug}.webp`;
@@ -173,7 +159,7 @@ export async function getMangaKakalotDetails(slug, bypassCache = false) {
     // 1. Fetch main page metadata (title, cover, description, authors, status)
     const pageUrl = `${BASE_URL}/manga/${cleanSlug}`;
     const pageRes = await fetchWithTimeout(pageUrl, { headers: HEADERS }, 6000);
-    let title = cleanSlug.replace(/-/g, ' ');
+    let title = cleanTitle(cleanSlug.replace(/-/g, ' '));
     let coverUrl = `https://img-r1.2xstorage.com/thumb/${cleanSlug}.webp`;
     let description = '';
     let status = 'Ongoing';
@@ -183,10 +169,11 @@ export async function getMangaKakalotDetails(slug, bypassCache = false) {
     if (pageRes.ok) {
       const html = await pageRes.text();
       const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-      if (h1Match) title = cleanTitle(h1Match[1].trim());
+      if (h1Match) title = cleanTitle(decodeHtml(h1Match[1].replace(/<[^>]+>/g, ' ').trim()));
 
-      const imgMatch = html.match(/class="manga-info-pic"[\s\S]*?<img[^>]+src="([^"]+)"/i);
-      if (imgMatch) coverUrl = imgMatch[1];
+      const picBlock = html.match(/class="manga-info-pic"([\s\S]{0,1200})/i)?.[1] || '';
+      const picCover = picBlock ? extractBestImgUrlFromTag(picBlock, BASE_URL) : '';
+      if (picCover) coverUrl = picCover;
 
       const descMatch = html.match(/id="contentBox"[^>]*>([\s\S]*?)<\/div>/i);
       if (descMatch) {
@@ -249,7 +236,9 @@ export async function getMangaKakalotDetails(slug, bypassCache = false) {
       latestChapter: chapters[0] ? chapters[0].chapter : null,
     };
 
-    setCache(cacheKey, result);
+    if (chapters.length > 0) {
+      setCache(cacheKey, result);
+    }
     return result;
   } catch (err) {
     console.warn(`getMangaKakalotDetails error for ${cleanSlug}:`, err.message);
@@ -284,19 +273,21 @@ export async function getMangaKakalotChapterPages(rawChapterId) {
 
     const seenUrls = new Set();
     const rawImages = [];
-    const imgTags = [...html.matchAll(/<img\b[^>]*>/gi)];
+    const readerBlockMatch = html.match(/<div[^>]+class=["'][^"']*container-chapter-reader[^"']*["'][^>]*>([\s\S]{0,160000})/i);
+    const readerScope = readerBlockMatch
+      ? (readerBlockMatch[1].split(/<(?:footer\b|div[^>]+(?:class=["'][^"']*(?:comment|related|footer|nav-previous)|id=["'](?:comments|footer)["']))/i)[0] || readerBlockMatch[1])
+      : html;
+    const imgTags = [...readerScope.matchAll(/<img\b[^>]*>/gi)];
 
     for (const tagMatch of imgTags) {
-      const tag = tagMatch[0];
-      const dataSrcM = tag.match(/\bdata-src="([^"]+)"/i);
-      const srcM = tag.match(/\bsrc="([^"]+)"/i);
-      const u = (dataSrcM?.[1] || srcM?.[1] || '').trim();
+      const u = extractBestImgUrlFromTag(tagMatch[0], BASE_URL);
       if (!u || !u.startsWith('http')) continue;
       if (u.includes('avatar') || u.includes('logo') || u.includes('icon') || u.includes('banner')) continue;
       const isChapterHost =
+        Boolean(readerBlockMatch) ||
         u.includes('2xstorage.com/') ||
         u.includes('kakamanga.com/') ||
-        /chapter[^"]*\.(?:jpg|jpeg|png|webp)/i.test(u);
+        /chapter[^"]*\.(?:jpg|jpeg|png|webp|avif)/i.test(u);
       if (!isChapterHost) continue;
       if (!seenUrls.has(u)) {
         seenUrls.add(u);

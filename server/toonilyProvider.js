@@ -4,7 +4,8 @@
  * Series Details, Chapter Lists (including /ajax/chapters/ & admin-ajax.php), and Chapter Pages.
  */
 
-import { decodeHtml, cleanTitle, getFallbackCover, deduplicateChapters, isBlockedHtml } from './htmlUtils.js';
+import { decodeHtml, cleanTitle, getFallbackCover, deduplicateChapters, isBlockedHtml, createBoundedCache } from './htmlUtils.js';
+import { extractBestImgUrlFromTag } from './nsfwParsers.js';
 
 export const TOONILY_BASE_URL = 'https://toonily.com';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -17,27 +18,9 @@ const TOONILY_HEADERS = {
   'Cookie': 'toonily-mature=1',
 };
 
-const cache = new Map();
-const CACHE_TTL_MS = 10 * 60 * 1000;
-
-function getCached(key) {
-  const entry = cache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.timestamp > CACHE_TTL_MS) {
-    cache.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-
-function setCache(key, data) {
-  if (!data) return;
-  if (cache.size > 400) {
-    const firstKey = cache.keys().next().value;
-    if (firstKey) cache.delete(firstKey);
-  }
-  cache.set(key, { data, timestamp: Date.now() });
-}
+const cache = createBoundedCache({ maxEntries: 400, ttlMs: 10 * 60 * 1000 });
+function getCached(key) { return cache.get(key); }
+function setCache(key, data) { cache.set(key, data); }
 
 export function isAllowedToonilyUrl(rawUrl = '') {
   try {
@@ -81,19 +64,7 @@ function resolveToonilyAbsoluteUrl(rawUrl, baseUrl = TOONILY_BASE_URL) {
 }
 
 function extractImageFromTag(imgTag, baseUrl = TOONILY_BASE_URL) {
-  if (!imgTag) return '';
-  const attrMatch = imgTag.match(/\b(?:data-src|data-lazy-src|data-original|data-cfsrc|src)=["']([^"']+)["']/i);
-  if (attrMatch?.[1]) {
-    const u = resolveToonilyAbsoluteUrl(attrMatch[1], baseUrl);
-    if (u) return u;
-  }
-  const srcsetMatch = imgTag.match(/\b(?:data-srcset|srcset)=["']([^"']+)["']/i);
-  if (srcsetMatch?.[1]) {
-    const first = srcsetMatch[1].split(',')[0]?.trim().split(/\s+/)[0];
-    const u = resolveToonilyAbsoluteUrl(first, baseUrl);
-    if (u) return u;
-  }
-  return '';
+  return extractBestImgUrlFromTag(imgTag, baseUrl);
 }
 
 export function extractToonilySeriesRef(seriesUrl = '') {
@@ -138,6 +109,11 @@ export function resolveToonilyChapterUrl(chapterIdOrUrl = '', mangaId = '', chNu
     const chSlug = parts.slice(1).join(':') || `chapter-${String(chNum || '1').replace(/[^0-9.]/g, '') || '1'}`;
     const seriesBase = resolveToonilySeriesUrl(seriesTok, base).replace(/\/+$/, '');
     return `${seriesBase}/${chSlug.replace(/^\/+|\/+$/g, '')}/`;
+  }
+  if (cid.startsWith('toonily:')) {
+    const cleanNum = String(chNum || '1').replace(/[^0-9.]/g, '') || '1';
+    const seriesBase = resolveToonilySeriesUrl(cid, base).replace(/\/+$/, '');
+    return `${seriesBase}/chapter-${cleanNum}/`;
   }
   const mid = String(mangaId || '').trim();
   if (mid) {
@@ -418,7 +394,9 @@ export function parseToonilyChapterPagesHtml(html = '', chapterUrl = '', chapter
   };
 
   const containerMatch = html.match(/<div[^>]+class=["'][^"']*(?:reading-content|page-break|chapter-content|wp-manga-chapter)[^"']*["'][^>]*>([\s\S]{0,160000})/i);
-  const scanHtml = containerMatch ? containerMatch[1] : html;
+  const scanHtml = containerMatch
+    ? (containerMatch[1].split(/<(?:footer\b|div[^>]+(?:class=["'][^"']*(?:related-manga|c-comments|chapter-warning|entry-footer)|id=["'](?:comments|footer)["']))/i)[0] || containerMatch[1])
+    : html;
 
   for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
     const imgUrl = extractImageFromTag(m[0], chapterUrl || TOONILY_BASE_URL);

@@ -1,4 +1,5 @@
-import { decodeHtml, cleanTitle } from './htmlUtils.js';
+import { decodeHtml, cleanTitle, createBoundedCache } from './htmlUtils.js';
+import { extractBestImgUrlFromTag } from './nsfwParsers.js';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 const HEADERS = {
@@ -10,18 +11,9 @@ const HEADERS = {
 
 const BASE_URL = 'https://mangakatana.com';
 
-const cache = new Map();
-const CACHE_TTL = 1000 * 60 * 20; // 20 minutes
-
-function getCached(key) {
-  const item = cache.get(key);
-  if (item && Date.now() - item.time < CACHE_TTL) return item.data;
-  return null;
-}
-
-function setCache(key, data) {
-  cache.set(key, { data, time: Date.now() });
-}
+const cache = createBoundedCache({ maxEntries: 400, ttlMs: 20 * 60 * 1000 });
+function getCached(key) { return cache.get(key); }
+function setCache(key, data) { cache.set(key, data); }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -171,7 +163,7 @@ export async function searchMangaKatana(query = '') {
       const titleMatch = item.match(/<h3 class="title">\s*<a[^>]*>([^<]+)<\/a>/i);
       const chMatch = item.match(/Update chapter\s*([0-9.]+)/i);
       const statusMatch = item.match(/class="status\s+([^"]+)"/i);
-      const genreMatches = [...item.matchAll(/<a href="https:\/\/mangakatana\.com\/genre\/[^"]*">([^<]+)<\/a>/gi)].map(g => g[1]);
+      const genreMatches = [...item.matchAll(/<a href="https:\/\/mangakatana\.com\/genre\/[^"]*">([^<]+)<\/a>/gi)].map(g => decodeHtml(g[1].trim()));
 
       if (slugMatch && titleMatch) {
         const slug = slugMatch[1];
@@ -253,7 +245,7 @@ export async function getMangaKatanaDetails(mangaId, bypassCache = false) {
     const authorMatch = html.match(/<a class="author"[^>]*>([^<]+)<\/a>/i);
     const author = authorMatch ? decodeHtml(authorMatch[1].trim()) : 'Top Artist';
 
-    const genreMatches = [...html.matchAll(/<a href="https:\/\/mangakatana\.com\/genre\/[^"]*">([^<]+)<\/a>/gi)].map(g => g[1]);
+    const genreMatches = [...html.matchAll(/<a href="https:\/\/mangakatana\.com\/genre\/[^"]*">([^<]+)<\/a>/gi)].map(g => decodeHtml(g[1].trim()));
 
     // Chapters - extract from table rows including published update time
     const trMatches = [...html.matchAll(/<tr[^>]*>\s*<td>\s*<div class="chapter">\s*<a href="(?:https:\/\/mangakatana\.com)?\/manga\/[^/]+\/([^"]+)"[^>]*>([\s\S]*?)<\/a>\s*<\/div>\s*<\/td>(?:\s*<td>\s*<div class="update_time">([^<]*)<\/div>\s*<\/td>)?/gi)];
@@ -300,8 +292,11 @@ export async function getMangaKatanaDetails(mangaId, bypassCache = false) {
     chapters.sort((a, b) => {
       const numA = parseFloat(a.chapter);
       const numB = parseFloat(b.chapter);
-      if (!isNaN(numA) && !isNaN(numB)) return numB - numA;
-      return 0;
+      const hasA = !Number.isNaN(numA);
+      const hasB = !Number.isNaN(numB);
+      if (hasA && hasB) return numB - numA;
+      if (hasA !== hasB) return hasB ? 1 : -1;
+      return String(b.chapter || b.title || '').localeCompare(String(a.chapter || a.title || ''));
     });
 
     const result = {
@@ -323,7 +318,9 @@ export async function getMangaKatanaDetails(mangaId, bypassCache = false) {
       sourceName: 'MangaKatana',
     };
 
-    setCache(cacheKey, result);
+    if (chapters.length > 0) {
+      setCache(cacheKey, result);
+    }
     return result;
   } catch (err) {
     console.error(`getMangaKatanaDetails error for ${slug}:`, err.message);
@@ -355,26 +352,30 @@ export async function getMangaKatanaChapterPages(rawChapterId) {
     const html = await res.text();
 
     let rawUrls = [];
-    const allMatches = [...html.matchAll(/var\s+([a-zA-Z0-9_]+)\s*=\s*\[([^\]]*https?:[^\]]*)\]/gi)];
-    for (const match of allMatches) {
-      const urls = [...match[2].matchAll(/['"](https?:\/\/[^'"]+)['"]/g)]
+    const thzq = html.match(/var\s+thzq\s*=\s*\[([^\]]+)\]/i);
+    if (thzq) {
+      rawUrls = [...thzq[1].matchAll(/['"](https?:\/\/[^'"]+)['"]/g)]
         .map(m => m[1])
         .filter(u => /\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?|$)/i.test(u) || u.includes('/token/'));
-      if (urls.length > rawUrls.length) {
-        rawUrls = urls;
+    }
+
+    if (rawUrls.length === 0) {
+      const allMatches = [...html.matchAll(/var\s+([a-zA-Z0-9_]+)\s*=\s*\[([^\]]*https?:[^\]]*)\]/gi)];
+      for (const match of allMatches) {
+        const urls = [...match[2].matchAll(/['"](https?:\/\/[^'"]+)['"]/g)]
+          .map(m => m[1])
+          .filter(u => /\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?|$)/i.test(u) || u.includes('/token/'));
+        if (urls.length > rawUrls.length) {
+          rawUrls = urls;
+        }
       }
     }
 
     if (rawUrls.length === 0) {
-      const thzq = html.match(/var\s+thzq\s*=\s*\[([^\]]+)\]/i);
-      if (thzq) {
-        rawUrls = [...thzq[1].matchAll(/['"](https?:\/\/[^'"]+)['"]/g)].map(m => m[1]);
-      }
-    }
-
-    if (rawUrls.length === 0) {
-      // Fallback img tags in page
-      rawUrls = [...html.matchAll(/<img[^>]+src="([^"]*mangakatana\.com\/token\/[^"]+)"/gi)].map(m => m[1]);
+      // Fallback img tags in page using priority lazy-image extraction
+      rawUrls = [...html.matchAll(/<img\b[^>]*>/gi)]
+        .map(m => extractBestImgUrlFromTag(m[0], BASE_URL))
+        .filter(u => u && (u.includes('mangakatana.com/token/') || /\/token\/.*\.(?:jpg|jpeg|png|webp|avif)/i.test(u)));
     }
 
     const pages = rawUrls.map((imgUrl, idx) => ({

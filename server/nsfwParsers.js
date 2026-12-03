@@ -560,7 +560,7 @@ export function parseNsfwGalleryOrInertiaDetails(html = '', targetUrl = '', mang
 
   const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
-  const rawTitle = (h1Match ? h1Match[1].replace(/<[^>]+>/g, ' ') : ogTitle || 'Gallery').replace(/\s*[|»\-]\s*(?:nhentai|HentaiFox|AsmHentai|E-Hentai).*$/i, '').trim();
+  const rawTitle = (h1Match ? h1Match[1].replace(/<[^>]+>/g, ' ') : ogTitle || 'Gallery').replace(/\s*[|»-]\s*(?:nhentai|HentaiFox|AsmHentai|E-Hentai).*$/i, '').trim();
   const title = cleanTitle(decodeHtml(rawTitle)) || 'Doujin Gallery';
 
   const rawCover =

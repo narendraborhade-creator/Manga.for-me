@@ -1,4 +1,5 @@
 import { getMangaRecommendations } from '../../server/mangaProvider.js';
+import { firstParam, parseBoundedLimit } from '../../server/htmlUtils.js';
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -18,10 +19,10 @@ export default async function handler(req, res) {
 
   try {
     const urlObj = new URL(req.url, 'http://localhost');
-    const id = req.query?.id || urlObj.searchParams.get('id') || '';
-    const genresRaw = req.query?.genres || urlObj.searchParams.get('genres') || '';
+    const id = firstParam(req.query?.id ?? urlObj.searchParams.get('id')).slice(0, 150);
+    const genresRaw = firstParam(req.query?.genres ?? urlObj.searchParams.get('genres')).slice(0, 200);
     const genres = genresRaw ? genresRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
-    const limit = parseInt(req.query?.limit || urlObj.searchParams.get('limit') || '8', 10);
+    const limit = parseBoundedLimit(req.query?.limit ?? urlObj.searchParams.get('limit'), 8, 1, 30);
 
     const recommendations = await getMangaRecommendations(id, genres, limit);
     res.setHeader('Content-Type', 'application/json');

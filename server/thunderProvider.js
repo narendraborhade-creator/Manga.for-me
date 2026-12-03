@@ -205,7 +205,7 @@ export async function getThunderDetails(rawId, bypassCache = false) {
     let altTitles = [];
     if (altMatch) {
       const rawAlt = decodeHtml(altMatch[1].replace(/<[^>]+>/g, ' ').trim());
-      altTitles = rawAlt.split(/[\/,|•]+/).map(t => cleanTitle(t.trim())).filter(t => t.length > 1);
+      altTitles = rawAlt.split(/[/,|•]+/).map(t => cleanTitle(t.trim())).filter(t => t.length > 1);
     }
     if (slug === 'forget-about-the-succession-im-here-to-heal') {
       if (!altTitles.includes("To Hell with Being Heir, I'm going to Heal")) {
@@ -264,7 +264,7 @@ export async function getThunderDetails(rawId, bypassCache = false) {
 
     // Fallback chapter matcher if data-num is missing
     if (chapters.length === 0) {
-      const altChRegex = /href="(https:\/\/en-thunderscans\.com\/[^\"]*chapter-([0-9.]+)[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
+      const altChRegex = /href="(https:\/\/en-thunderscans\.com\/[^"]*chapter-([0-9.]+)[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
       let m2;
       while ((m2 = altChRegex.exec(html)) !== null) {
         const chUrl = m2[1];

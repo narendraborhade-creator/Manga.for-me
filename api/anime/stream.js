@@ -12,6 +12,8 @@
  * Endpoint: /api/anime/stream?title=Solo+Leveling&ep=1&malId=52299&dub=false
  */
 
+import { firstParam } from '../../server/htmlUtils.js';
+
 const ANISKIP_BASE = 'https://api.aniskip.com/v2/skip-times';
 
 export default async function handler(req, res) {
@@ -33,10 +35,10 @@ export default async function handler(req, res) {
 
   try {
     const urlObj = new URL(req.url, 'http://localhost');
-    const rawTitle = req.query?.title || urlObj.searchParams.get('title') || '';
-    const ep = req.query?.ep || req.query?.episode || urlObj.searchParams.get('ep') || '1';
-    const malId = req.query?.malId || urlObj.searchParams.get('malId') || '';
-    const isDub = (req.query?.dub || urlObj.searchParams.get('dub')) === 'true';
+    const rawTitle = firstParam(req.query?.title ?? urlObj.searchParams.get('title')).slice(0, 200);
+    const ep = firstParam(req.query?.ep ?? req.query?.episode ?? urlObj.searchParams.get('ep'), '1').slice(0, 20);
+    const malId = firstParam(req.query?.malId ?? urlObj.searchParams.get('malId')).slice(0, 40);
+    const isDub = firstParam(req.query?.dub ?? urlObj.searchParams.get('dub')) === 'true';
 
     const cleanTitle = (rawTitle || '')
       .replace(/[:;!?()[\]]/g, ' ')

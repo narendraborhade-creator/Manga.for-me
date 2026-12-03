@@ -4,6 +4,8 @@
  * Endpoint: /api/anime/source?title=Solo+Leveling&ep=1&malId=52299&dub=false
  */
 
+import { firstParam } from '../../server/htmlUtils.js';
+
 export default async function handler(req, res) {
   // CORS headers
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -23,10 +25,10 @@ export default async function handler(req, res) {
 
   try {
     const urlObj = new URL(req.url, 'http://localhost');
-    const rawTitle = req.query?.title || urlObj.searchParams.get('title') || '';
-    const ep = req.query?.ep || req.query?.episode || urlObj.searchParams.get('ep') || '1';
-    const malId = req.query?.malId || urlObj.searchParams.get('malId') || '';
-    const isDub = (req.query?.dub || urlObj.searchParams.get('dub')) === 'true';
+    const rawTitle = firstParam(req.query?.title ?? urlObj.searchParams.get('title')).slice(0, 200);
+    const ep = firstParam(req.query?.ep ?? req.query?.episode ?? urlObj.searchParams.get('ep'), '1').slice(0, 20);
+    const malId = firstParam(req.query?.malId ?? urlObj.searchParams.get('malId')).slice(0, 40);
+    const isDub = firstParam(req.query?.dub ?? urlObj.searchParams.get('dub')) === 'true';
 
     const cleanTitle = (rawTitle || '')
       .replace(/[:;!?()[\]]/g, ' ')
@@ -39,7 +41,7 @@ export default async function handler(req, res) {
     // Provides fallback candidate HLS streams and multi-source endpoints
     const sources = [
       {
-        url: `https://anitaku.pe/category/${titleSlug}${isDub ? '-dub' : ''}`,
+        url: `https://anitaku.so/category/${titleSlug}${isDub ? '-dub' : ''}`,
         isM3U8: false,
         quality: '1080p',
         server: 'Consumet / Anitaku',
