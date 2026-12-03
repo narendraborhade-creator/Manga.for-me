@@ -78,7 +78,10 @@ import {
   parseNsfwSpecialChapterImages,
   extractEHentaiPageLinks,
   extractEHentaiReaderImg,
-  extractBestImgUrlFromTag
+  extractBestImgUrlFromTag,
+  isSameSiteDomain,
+  extractGenericChapterLinksFromHtml,
+  extractGenericReaderImagesFromHtml
 } from './nsfwParsers.js';
 
 // Server-side provider for complete manga chapters and pages
@@ -1729,53 +1732,13 @@ async function getGenericExtDetailsServer(mangaId) {
       || html.match(/<div class="entry-content"[^>]*>([\s\S]*?)<\/div>/i);
     const description = descMatch ? decodeHtml(descMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) : `Read ${title} from ${sourceName}.`;
 
-    const extractChLinks = (sourceHtml, isFragment = false) => {
-      const found = [];
-      const seenUrls = new Set();
-      let targetHost = '';
-      try { targetHost = new URL(targetUrl).hostname.replace(/^www\./, ''); } catch {}
-      const targetSeriesMatch = targetUrl.match(/\/(?:manga|series|comic|webtoon|manhwa|title)\/([^/?#]+)/i);
-      const targetSeriesSlug = targetSeriesMatch ? targetSeriesMatch[1].toLowerCase() : '';
-
-      let scanScope = sourceHtml;
-      if (!isFragment) {
-        const containerMatch = sourceHtml.match(/<ul[^>]+class=["'][^"']*row-content-chapter[^"']*["'][^>]*>([\s\S]*?)<\/ul>/i)
-          || sourceHtml.match(/<div[^>]+class=["'][^"']*(?:listing-chapters_wrap|version-chap|eplister|chapter-list|chapters-list)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)
-          || sourceHtml.match(/<div[^>]+id=["']chapterlist["'][^>]*>([\s\S]*?)<\/div>/i);
-        if (containerMatch && /<a\b/i.test(containerMatch[1])) {
-          scanScope = containerMatch[1];
-        }
-      }
-
-      for (const m of scanScope.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,400}?)<\/a>/gi)) {
-        const chUrl = resolveExtUrlServer(m[1], targetUrl);
-        if (!chUrl || seenUrls.has(chUrl)) continue;
-        try {
-          const uHost = new URL(chUrl).hostname.replace(/^www\./, '');
-          if (targetHost && !uHost.endsWith(targetHost)) continue;
-        } catch { continue; }
-        if (chUrl.replace(/\/+$/, '') === targetUrl.replace(/\/+$/, '')) continue;
-        if (/\/(genre|tag|author|artist|login|register|wp-admin|wp-login|user|comment)/i.test(chUrl)) continue;
-        if (targetSeriesSlug) {
-          const chSeriesMatch = chUrl.match(/\/(?:manga|series|comic|webtoon|manhwa|title)\/([^/?#]+)\//i);
-          if (chSeriesMatch && chSeriesMatch[1].toLowerCase() !== targetSeriesSlug) continue;
-        }
-        const text = decodeHtml(m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-        const looksLikeChapter = /(?:chapter|ch[-_/]|\/c[0-9]|ep[-_]|\/read\/|\/view\/|\/g\/\d+\/\d+)/i.test(chUrl)
-          || /\b(?:chapter|ch\.?|ep\.?|episode)\s*[0-9]+/i.test(text);
-        if (!looksLikeChapter) continue;
-        seenUrls.add(chUrl);
-        const numMatch = text.match(/(?:chapter|ch\.?|ep\.?|episode)\s*([0-9]+(?:\.[0-9]+)?)/i)
-          || chUrl.match(/(?:chapter|ch|ep)[-_]?([0-9]+(?:\.[0-9]+)?)/i);
-        const chNum = numMatch ? numMatch[1] : String(found.length + 1);
-        found.push({
-          id: `ext_ch:${encodeExtTokenServer(homeUrl || targetUrl)}:${encodeExtTokenServer(chUrl)}`,
-          chapter: chNum,
-          title: text,
-        });
-      }
-      return found;
-    };
+    const extractChLinks = (sourceHtml, isFragment = false) => extractGenericChapterLinksFromHtml(sourceHtml, {
+      targetUrl,
+      homeUrl,
+      isFragment,
+      resolveUrl: resolveExtUrlServer,
+      makeChapterId: (hUrl, cUrl) => `ext_ch:${encodeExtTokenServer(hUrl)}:${encodeExtTokenServer(cUrl)}`,
+    });
 
     let rawChapters = extractChLinks(html, false);
     if (rawChapters.length === 0) {
@@ -1897,36 +1860,10 @@ async function getGenericExtChapterPagesServer(chapterId) {
       return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
     }
 
-    const rawImages = [];
-    const seen = new Set();
-    const pushImg = (src) => {
-      const resolved = resolveExtUrlServer(src, targetUrl);
-      if (!resolved) return;
-      const lower = resolved.toLowerCase();
-      if (lower.includes('logo') || lower.includes('favicon') || lower.includes('avatar') || lower.includes('banner') || lower.includes('spinner') || lower.includes('loading') || lower.includes('search-loading') || lower.includes('1x1') || lower.includes('/themes/') || /\/images\/manhwa18\.png$/i.test(lower)) return;
-      if (!seen.has(resolved)) { seen.add(resolved); rawImages.push(resolved); }
-    };
-
-    const tsMatch = html.match(/ts_reader\.run\(\s*(\{[\s\S]*?\})\s*\)/i) || html.match(/"images"\s*:\s*(\[[^\]]+\])/i);
-    if (tsMatch) {
-      for (const um of tsMatch[1].matchAll(/["'](https?:[^"']+\.(?:jpg|jpeg|png|webp|avif|gif)[^"']*)["']/gi)) {
-        pushImg(um[1].replace(/\\\//g, '/'));
-      }
-    }
-    if (rawImages.length === 0) {
-      const containerMatch = html.match(/<div[^>]+(?:class|id)=["'][^"']*(?:reading-content|readerarea|container-chapter-reader|chapter-content|chapter_content|read-content|page-break|image-container|gdt)[^"']*["'][^>]*>([\s\S]{0,120000})/i);
-      const rawScan = containerMatch ? containerMatch[1] : html;
-      const scanHtml = containerMatch
-        ? (rawScan.split(/<(?:footer\b|div[^>]+(?:class=["'][^"']*(?:related-manga|c-comments|chapter-warning|entry-footer)|id=["'](?:comments|footer)["']))/i)[0] || rawScan)
-        : rawScan;
-      for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
-        const src = extractBestImgUrlFromTag(m[0], targetUrl);
-        if (!src) continue;
-        if (containerMatch || /\.(?:jpg|jpeg|png|webp|avif)/i.test(src) || /\/(?:chapter|galleries|manga|comic|webtoon|uploads|media|cdn|images)\//i.test(src)) {
-          pushImg(src);
-        }
-      }
-    }
+    const rawImages = extractGenericReaderImagesFromHtml(html, {
+      targetUrl,
+      resolveUrl: resolveExtUrlServer,
+    });
     if (rawImages.length > 0) {
       const pages = rawImages.map((imgUrl, idx) => ({
         pageNumber: idx + 1,
@@ -3178,6 +3115,10 @@ async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'pop
     try {
       const res = await safeFetchWithRedirectGuard(targetUrl, { headers: { ...HEADERS, Referer: referer || `${cleanHome}/` } }, { timeoutMs: 9000 });
       lastStatus = res.status;
+      if (res.url && !isSameSiteDomain(targetUrl, res.url)) {
+        lastError = `${sourceLabel || baseHost} redirected to an external site (${new URL(res.url).hostname})`;
+        continue;
+      }
       if (res.status === 403 || res.status === 503) {
         cloudflareBlocked = true;
         lastError = `${sourceLabel || baseHost} returned HTTP ${res.status} (Cloudflare/bot protection)`;
@@ -3195,7 +3136,7 @@ async function fetchGenericSiteListingsServer(baseHome, sourceLabel, type = 'pop
         continue;
       }
 
-      const items = parseNsfwListingHtml(html, cleanHome, { name: sourceLabel || baseHost }, { limit: 40, wrapCover: wrapServerProxy });
+      const items = parseNsfwListingHtml(html, cleanHome, { name: sourceLabel || baseHost }, { limit: 40, mode: type, wrapCover: wrapServerProxy });
       if (items.length > 0) {
         // Fetch page 2 for richer collection depth when page 1 succeeded cleanly
         if (items.length < 28 && Array.isArray(page2Urls) && page2Urls[0] && isValidProxyTarget(page2Urls[0])) {

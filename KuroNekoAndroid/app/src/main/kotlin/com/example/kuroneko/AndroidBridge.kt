@@ -16,7 +16,11 @@ import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import android.widget.Toast
 import com.example.kuroneko.data.MangaRepository
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -26,8 +30,14 @@ import java.io.FileOutputStream
 
 class AndroidBridge(
     private val context: Context,
-    private val repository: MangaRepository
+    private val repository: MangaRepository,
+    private val evaluateJs: ((String) -> Unit)? = null
 ) {
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun dispose() {
+        bridgeScope.cancel()
+    }
     @JavascriptInterface
     fun getChapterPages(mangaId: String, chapterId: String, chNum: String, title: String): String {
         return runBlocking(Dispatchers.IO) {
@@ -129,6 +139,65 @@ class AndroidBridge(
                     put("body", "")
                     put("error", e.message ?: "Native fetch error")
                 }.toString()
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchNetworkAsync(
+        requestId: String?,
+        url: String?,
+        method: String? = "GET",
+        referer: String? = "",
+        body: String? = "",
+        contentType: String? = ""
+    ) {
+        val reqId = requestId?.trim().orEmpty()
+        if (reqId.isBlank()) return
+        val targetUrl = url?.trim().orEmpty()
+        val eval = evaluateJs ?: return
+        bridgeScope.launch {
+            val jsonPayload = if (targetUrl.isBlank()) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("status", 0)
+                    put("cloudflareBlocked", false)
+                    put("body", "")
+                    put("error", "Empty URL")
+                }.toString()
+            } else {
+                try {
+                    withTimeoutOrNull(14_000L) {
+                        repository.fetchNetworkResponse(
+                            rawUrl = targetUrl,
+                            method = method?.trim().orEmpty().ifBlank { "GET" },
+                            refererHint = referer?.trim().orEmpty(),
+                            bodyStr = body.orEmpty(),
+                            contentType = contentType?.trim().orEmpty()
+                        )
+                    } ?: JSONObject().apply {
+                        put("ok", false)
+                        put("status", 0)
+                        put("cloudflareBlocked", false)
+                        put("body", "")
+                        put("error", "Native request timed out")
+                    }.toString()
+                } catch (e: Exception) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("status", 0)
+                        put("cloudflareBlocked", false)
+                        put("body", "")
+                        put("error", e.message ?: "Native fetch error")
+                    }.toString()
+                }
+            }
+            val js = "window.__kuronekoResolveNet && window.__kuronekoResolveNet(${JSONObject.quote(reqId)}, ${JSONObject.quote(jsonPayload)});"
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    eval(js)
+                } catch (_: Exception) {
+                }
             }
         }
     }

@@ -23,6 +23,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var repository: MangaRepository
+    private var androidBridge: AndroidBridge? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,8 +115,14 @@ class MainActivity : ComponentActivity() {
         val defaultUserAgent = settings.userAgentString
         settings.userAgentString = "$defaultUserAgent KuroNekoAndroid/1.0"
 
-        // Inject Native Android Bridge
-        webView.addJavascriptInterface(AndroidBridge(this, repository), "AndroidBridge")
+        // Inject Native Android Bridge with async JS callback dispatcher
+        val bridge = AndroidBridge(this, repository) { js ->
+            if (::webView.isInitialized) {
+                webView.post { webView.evaluateJavascript(js, null) }
+            }
+        }
+        androidBridge = bridge
+        webView.addJavascriptInterface(bridge, "AndroidBridge")
 
         // Handle file / APK downloads triggered inside WebView
         webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
@@ -319,6 +326,8 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                androidBridge?.dispose()
+                androidBridge = null
                 if (::webView.isInitialized) {
                     webView.removeJavascriptInterface("AndroidBridge")
                     (webView.parent as? ViewGroup)?.removeView(webView)
@@ -351,6 +360,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        androidBridge?.dispose()
+        androidBridge = null
         if (::webView.isInitialized) {
             webView.removeJavascriptInterface("AndroidBridge")
             (webView.parent as? ViewGroup)?.removeView(webView)

@@ -5,6 +5,7 @@
 
 import { 
   getApiBaseUrl, 
+  canUseBackendApi,
   fetchClientHtml, 
   fetchClientPage,
   cleanTitle, 
@@ -13,7 +14,7 @@ import {
   toBase64Url,
   getFallbackCover
 } from './mangaApi.js';
-import { getNsfwSourceUrls, parseNsfwListingHtml } from '../../server/nsfwParsers.js';
+import { getNsfwSourceUrls, isSameSiteDomain, parseNsfwListingHtml } from '../../server/nsfwParsers.js';
 import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import { idbKvGet, idbKvSet, idbKvDelete } from './downloadManager.js';
 
@@ -42,6 +43,7 @@ function withSourceError(items, errorMeta = null) {
 }
 
 async function fetchBackendSourceCatalog(sourceId, mode, q, homeParam = '', timeoutMs = 5500) {
+  if (!canUseBackendApi()) return null;
   const baseUrl = getApiBaseUrl();
   const url = baseUrl
     ? `${baseUrl}/api/extensions/source?id=${encodeURIComponent(sourceId)}&type=${mode}${q ? `&q=${encodeURIComponent(q)}` : ''}${homeParam}&detailed=1`
@@ -247,21 +249,6 @@ export const DEFAULT_PREINSTALLED_EXTENSIONS = [
     ]
   },
   {
-    pkg: 'eu.kanade.tachiyomi.extension.en.hiperdex',
-    name: 'HiperDEX',
-    versionName: '1.4.25',
-    lang: 'en',
-    iconUrl: 'https://cdn.jsdelivr.net/gh/keiyoushi/extensions-source@main/src/en/hiperdex/res/mipmap-xhdpi/ic_launcher.png',
-    repoId: 'keiyoushi',
-    installedAt: Date.now(),
-    enabled: true,
-    isPinned: false,
-    contentWarning: 'CONTENT_WARNING_NSFW',
-    sources: [
-      { id: 'hiperdex', name: 'HiperDEX', language: 'en', homeUrl: 'https://hiperdex.com', badge: '18+ Manhwa', isNsfw: true }
-    ]
-  },
-  {
     pkg: 'eu.kanade.tachiyomi.extension.en.toonily',
     name: 'Toonily',
     versionName: '1.4.30',
@@ -319,21 +306,6 @@ export const DEFAULT_PREINSTALLED_EXTENSIONS = [
     contentWarning: 'CONTENT_WARNING_NSFW',
     sources: [
       { id: 'manhwa18cc', name: 'Manhwa18.cc', language: 'en', homeUrl: 'https://manhwa18.cc', badge: '18+ Raw/En', isNsfw: true }
-    ]
-  },
-  {
-    pkg: 'eu.kanade.tachiyomi.extension.en.manytoon',
-    name: 'ManyToon',
-    versionName: '1.4.22',
-    lang: 'en',
-    iconUrl: 'https://cdn.jsdelivr.net/gh/keiyoushi/extensions-source@main/src/en/manytoon/res/mipmap-xhdpi/ic_launcher.png',
-    repoId: 'keiyoushi',
-    installedAt: Date.now(),
-    enabled: true,
-    isPinned: false,
-    contentWarning: 'CONTENT_WARNING_NSFW',
-    sources: [
-      { id: 'manytoon', name: 'ManyToon', language: 'en', homeUrl: 'https://manytoon.com', badge: '18+ Webtoon', isNsfw: true }
     ]
   },
   {
@@ -896,7 +868,17 @@ export function getInstalledExtensions() {
   }
   const uninstalled = getStorageJSON('mihon_uninstalled_pkgs', []);
   let modified = false;
-  const currentList = saved.map(existing => {
+  const filteredSaved = saved.filter(existing => {
+    if (!existing) return false;
+    const isHijackedManytoon = existing.pkg === 'eu.kanade.tachiyomi.extension.en.manytoon'
+      && (existing.sources || []).some(s => String(s?.homeUrl || '').toLowerCase().includes('manytoon.com'));
+    if (isHijackedManytoon) {
+      modified = true;
+      return false;
+    }
+    return true;
+  });
+  const currentList = filteredSaved.map(existing => {
     const defMatch = DEFAULT_PREINSTALLED_EXTENSIONS.find(d => d.pkg === existing.pkg);
     if (!defMatch || !Array.isArray(defMatch.sources)) return existing;
     const existingIds = new Set((existing.sources || []).map(s => String(s.id || '').toLowerCase()));
@@ -1088,35 +1070,47 @@ async function fetchAniListNsfwSourceManga(mode = 'popular', query = '') {
   };
 
   try {
-    const fetchPage = async (pageNum) => {
-      const res = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({
-          query: gqlQuery,
-          variables: cleanQ ? { search: cleanQ, sort: [sortMode], page: pageNum } : { sort: [sortMode], page: pageNum }
-        }),
-        signal: AbortSignal.timeout(6500)
-      });
-      if (!res.ok) return [];
-      const json = await res.json();
-      return (json?.data?.Page?.media || []).map(mapAniMedia);
-    };
+    const gqlPayload = JSON.stringify({
+      query: gqlQuery,
+      variables: cleanQ ? { search: cleanQ, sort: [sortMode], page: 1 } : { sort: [sortMode], page: 1 }
+    });
+    const hasNative = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
 
-    const page1 = await fetchPage(1);
-    if (!cleanQ && page1.length >= 45) {
-      const page2 = await fetchPage(2).catch(() => []);
-      const seen = new Set(page1.map(it => it.id));
-      for (const it of page2) {
-        if (!seen.has(it.id)) {
-          seen.add(it.id);
-          page1.push(it);
-        }
+    if (hasNative) {
+      const page = await fetchClientPage('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        contentType: 'application/json',
+        body: gqlPayload,
+        timeoutMs: 8500,
+      });
+      if (page.ok && page.text?.trim().startsWith('{')) {
+        const json = JSON.parse(page.text);
+        return (json?.data?.Page?.media || []).map(mapAniMedia);
       }
+      return [];
     }
-    return page1;
+
+    const res = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: gqlPayload,
+      signal: AbortSignal.timeout(7000)
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const mapped = (json?.data?.Page?.media || []).map(mapAniMedia);
+      if (mapped.length > 0) return mapped;
+    }
+
+    const srv = await fetchBackendSourceCatalog('anilist_nsfw', mode, cleanQ, '', 7000);
+    return srv?.items || [];
   } catch (err) {
     console.warn('fetchAniListNsfwSourceManga error:', err);
+    try {
+      const srv = await fetchBackendSourceCatalog('anilist_nsfw', mode, cleanQ, '', 7000);
+      return srv?.items || [];
+    } catch {}
     return [];
   }
 }
@@ -1139,17 +1133,21 @@ async function fetchMangaDexSourceManga(mode = 'popular', query = '', showNsfw =
 
   try {
     let json = null;
-    // Use native Android OkHttp bridge first when in APK so WebView Origin headers don't trigger 403
-    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchHtml === 'function') {
+    const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
+    if (hasNativeBridge) {
       try {
-        const raw = window.AndroidBridge.fetchHtml(url);
-        if (raw && raw.trim().startsWith('{')) {
-          json = JSON.parse(raw);
+        const page = await fetchClientPage(url, {
+          referer: 'https://mangadex.org/',
+          headers: { Accept: 'application/json' },
+          timeoutMs: 8000,
+        });
+        if (page.ok && page.text?.trim().startsWith('{')) {
+          json = JSON.parse(page.text);
         }
       } catch {}
     }
 
-    if (!json) {
+    if (!json && !hasNativeBridge) {
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
         if (res.ok) {
@@ -1158,7 +1156,7 @@ async function fetchMangaDexSourceManga(mode = 'popular', query = '', showNsfw =
       } catch {}
     }
 
-    if (!json) {
+    if (!json && canUseBackendApi()) {
       try {
         const srv = await fetchBackendSourceCatalog(nsfwOnly ? 'mangadex_nsfw' : 'mangadex', mode, query, '', 6500);
         if (srv && srv.items.length > 0) return srv.items;
@@ -1270,7 +1268,7 @@ function parseToonilyListingHtmlClient(html = '', baseHome = 'https://toonily.co
 export async function fetchToonilySourceManga(mode = 'popular', query = '') {
   const q = String(query || '').trim();
   const baseHome = 'https://toonily.com';
-  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
   const action = q ? 'search' : (mode === 'latest' ? 'latest' : 'popular');
   const targetUrl = q
     ? `${baseHome}/?s=${encodeURIComponent(q)}&post_type=wp-manga`
@@ -1282,6 +1280,7 @@ export async function fetchToonilySourceManga(mode = 'popular', query = '') {
   let lastError = '';
 
   const tryBackendToonily = async () => {
+    if (!canUseBackendApi()) return [];
     const baseUrl = getApiBaseUrl();
     const qs = `action=${action}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
     const endpoints = baseUrl
@@ -1354,7 +1353,7 @@ export async function fetchToonilySourceManga(mode = 'popular', query = '') {
 
 export async function fetchManga18fxSourceManga(mode = 'popular', query = '') {
   const q = String(query || '').trim();
-  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
   const { primary, page2, referer } = getNsfwSourceUrls('manga18fx', 'https://manga18fx.com', mode, q);
   const targetUrl = primary[0] || 'https://manga18fx.com/hot-manga';
 
@@ -1733,17 +1732,19 @@ export async function fetchNHentaiSourceManga(mode = 'popular', query = '', sour
   };
 
   const htmlUrl = q ? `${baseHome}/search/?q=${encodeURIComponent(q)}` : `${baseHome}/`;
-  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
   let cloudflareBlocked = false;
   let lastError = '';
 
   const runClientFetch = async () => {
     let json = null;
-    try {
-      const res = await fetch(apiUrl, { signal: AbortSignal.timeout(5500) });
-      if (res.ok) json = await res.json();
-      else if (res.status === 403 || res.status === 503) cloudflareBlocked = true;
-    } catch {}
+    if (!hasNativeBridge) {
+      try {
+        const res = await fetch(apiUrl, { signal: AbortSignal.timeout(5500) });
+        if (res.ok) json = await res.json();
+        else if (res.status === 403 || res.status === 503) cloudflareBlocked = true;
+      } catch {}
+    }
 
     if (!json) {
       const apiPage = await fetchClientPage(apiUrl, { referer: baseHome, timeoutMs: 6000 });
@@ -1973,17 +1974,25 @@ export async function fetchGenericExtensionManga(sourceMeta, mode = 'popular', q
     lastUrl = targetUrl;
     try {
       const page = await fetchClientPage(targetUrl, { referer: referer || baseHome, timeoutMs: 6500 });
+      if (page.finalUrl && !isSameSiteDomain(targetUrl, page.finalUrl)) {
+        try {
+          lastError = `${sourceName} redirected to an external site (${new URL(page.finalUrl).hostname})`;
+        } catch {
+          lastError = `${sourceName} redirected to an external site`;
+        }
+        continue;
+      }
       if (page.ok && page.html) {
         const items = isNsfw
-          ? parseNsfwListingHtml(page.html, baseHome, sourceMeta, { limit: 40 })
+          ? parseNsfwListingHtml(page.html, baseHome, sourceMeta, { limit: 40, mode })
           : extractGenericCatalogItems(page.html, baseHome, sourceMeta);
         if (items.length > 0) {
-          if (isNsfw && items.length < 28 && page2Urls[0]) {
+          if (isNsfw && items.length < 16 && page2Urls[0]) {
             try {
               const p2 = await fetchClientPage(page2Urls[0], { referer: targetUrl, timeoutMs: 5000 });
-              if (p2.ok && p2.html) {
+              if (p2.ok && p2.html && (!p2.finalUrl || isSameSiteDomain(page2Urls[0], p2.finalUrl))) {
                 const seen = new Set(items.map(it => it.id));
-                for (const extra of parseNsfwListingHtml(p2.html, baseHome, sourceMeta, { limit: 24 })) {
+                for (const extra of parseNsfwListingHtml(p2.html, baseHome, sourceMeta, { limit: 24, mode })) {
                   if (items.length >= 40) break;
                   if (!seen.has(extra.id)) { seen.add(extra.id); items.push(extra); }
                 }
@@ -1998,7 +2007,7 @@ export async function fetchGenericExtensionManga(sourceMeta, mode = 'popular', q
           cfHits += 1;
         }
         if (page.error) lastError = page.error;
-        if (cfHits >= 2) break;
+        if (cfHits >= 1) break;
       }
     } catch {}
   }
@@ -2024,7 +2033,7 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
   const metaHomeUrl = sanitizeSafeUrl(String(sourceMeta?.homeUrl || sourceMeta?.baseUrl || '').trim(), { allowHttp: true }) || '';
   const metaHomeHost = (() => { try { return metaHomeUrl ? new URL(metaHomeUrl).hostname.replace(/^www\./, '').toLowerCase() : ''; } catch { return ''; } })();
   const homeParam = metaHomeUrl ? `&homeUrl=${encodeURIComponent(metaHomeUrl)}` : '';
-  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
 
   // 1. NHentai API / HTML client handler (strict host/id matching so unrelated "*hentai" sites aren't hijacked)
   if ((id === 'nhentai' || id.includes('nhentai') || metaHomeHost === 'nhentai.net' || metaHomeHost === 'nhentai.to' || metaHomeHost === 'nhentai.xxx') &&
@@ -2366,16 +2375,17 @@ export async function searchNsfwSources(query, onSourceResult = null, options = 
   const addedIds = new Set();
 
   const FAST_NSFW_PRIORITY = [
-    'anilist_nsfw',
+    'mangadex_nsfw',
     'manga18fx',
     'manhwa18',
     'manhwa18net',
-    'manhwa18cc',
-    'hentaifox',
-    'asmhentai',
-    'ehentai',
     'nhentai',
-    'mangadex_nsfw',
+    'ehentai',
+    'asmhentai',
+    'hentaifox',
+    'manhwa18cc',
+    'toonily',
+    'anilist_nsfw',
   ];
 
   installedSubSources.forEach(sub => {
@@ -2448,16 +2458,17 @@ async function fetchNsfwFeed(mode = 'popular', onBatch = null) {
   const seenKeys = new Set();
 
   const FAST_FEED_ORDER = [
-    'anilist_nsfw',
+    'mangadex_nsfw',
     'manga18fx',
     'manhwa18',
     'manhwa18net',
-    'manhwa18cc',
-    'hentaifox',
-    'asmhentai',
-    'ehentai',
     'nhentai',
-    'mangadex_nsfw',
+    'ehentai',
+    'asmhentai',
+    'hentaifox',
+    'manhwa18cc',
+    'toonily',
+    'anilist_nsfw',
   ];
 
   const enabledSubs = getInstalledNsfwSubSources(0).sort((a, b) => {
@@ -2467,36 +2478,48 @@ async function fetchNsfwFeed(mode = 'popular', onBatch = null) {
   });
   if (enabledSubs.length === 0) return [];
 
-  const CONCURRENCY = 6;
-  for (let i = 0; i < enabledSubs.length; i += CONCURRENCY) {
-    const chunk = enabledSubs.slice(i, i + CONCURRENCY);
-    const results = await Promise.allSettled(
-      chunk.map(sub => (mode === 'latest' ? fetchSourceLatest(sub.id, sub) : fetchSourcePopular(sub.id, sub)))
-    );
-    results.forEach((res, idx) => {
-      const sub = chunk[idx];
-      if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-        res.value.forEach(item => {
-          if (!item || !item.title) return;
-          const key = `${sub?.id || 'src'}:${item.id || cleanTitle(item.title).toLowerCase()}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            allResults.push({
-              ...item,
-              sourceId: item.sourceId || sub?.id,
-              sourceName: item.sourceName || sub?.name,
-              homeUrl: item.homeUrl || sub?.homeUrl || '',
-              contentWarning: 'CONTENT_WARNING_NSFW',
-              isNsfw: true
-            });
-          }
+  const feedSubs = enabledSubs.slice(0, 14);
+  const pushItemsFromSource = (sub, list) => {
+    if (!Array.isArray(list) || list.length === 0) return;
+    let addedCount = 0;
+    list.forEach(item => {
+      if (!item || !item.title) return;
+      const key = `${sub?.id || 'src'}:${item.id || cleanTitle(item.title).toLowerCase()}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        allResults.push({
+          ...item,
+          sourceId: item.sourceId || sub?.id,
+          sourceName: item.sourceName || sub?.name,
+          homeUrl: item.homeUrl || sub?.homeUrl || '',
+          contentWarning: 'CONTENT_WARNING_NSFW',
+          isNsfw: true,
         });
+        addedCount += 1;
       }
     });
-    if (typeof onBatch === 'function' && allResults.length > 0) {
+    if (addedCount > 0 && typeof onBatch === 'function') {
       onBatch([...allResults]);
     }
-  }
+  };
+
+  let cursor = 0;
+  const workerCount = Math.min(5, feedSubs.length);
+  const worker = async () => {
+    while (cursor < feedSubs.length) {
+      const idx = cursor;
+      cursor += 1;
+      const sub = feedSubs[idx];
+      try {
+        const list = mode === 'latest'
+          ? await fetchSourceLatest(sub.id, sub)
+          : await fetchSourcePopular(sub.id, sub);
+        pushItemsFromSource(sub, list);
+      } catch {}
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return allResults;
 }
 

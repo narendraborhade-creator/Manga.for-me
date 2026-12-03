@@ -56,6 +56,13 @@ class MangaRepository(context: Context) {
     }
 
     private val httpClient: OkHttpClient = getOrCreateHttpClient(appContext)
+    private val fastNetworkClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val slugMap: Map<String, String> = mapOf(
         "01J76XY7E9FNDZ1DBBM6PBJPFK" to "one-piece.49",
@@ -2034,7 +2041,7 @@ class MangaRepository(context: Context) {
                 .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
                 .header("User-Agent", requestUserAgent(url))
 
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            fastNetworkClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful || response.body == null) return null
 
                 val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -2136,7 +2143,7 @@ class MangaRepository(context: Context) {
                 reqBuilder.post(bodyStr.toRequestBody(media))
             }
 
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            fastNetworkClient.newCall(reqBuilder.build()).execute().use { response ->
                 val status = response.code
                 val respBody = readBoundedBody(response.body)
                 val blocked = isCloudflareBlocked(status, respBody)
@@ -2184,7 +2191,7 @@ class MangaRepository(context: Context) {
                 reqBuilder.header("Referer", origin)
             }
 
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            fastNetworkClient.newCall(reqBuilder.build()).execute().use { response ->
                 val body = readBoundedBody(response.body)
                 if (response.isSuccessful && !isCloudflareBlocked(response.code, body)) {
                     body

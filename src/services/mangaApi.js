@@ -9,7 +9,8 @@ import {
   parseNsfwSpecialChapterImages,
   extractEHentaiPageLinks,
   extractEHentaiReaderImg,
-  extractBestImgUrlFromTag
+  extractGenericChapterLinksFromHtml,
+  extractGenericReaderImagesFromHtml
 } from '../../server/nsfwParsers.js';
 
 export const FALLBACK_MANGA_CATALOG = [
@@ -1399,6 +1400,12 @@ export function getApiBaseUrl() {
   return '';
 }
 
+export function canUseBackendApi() {
+  if (getApiBaseUrl()) return true;
+  if (typeof window === 'undefined') return false;
+  return window.location?.protocol !== 'file:';
+}
+
 export function setApiBaseUrl(url) {
   if (typeof window !== 'undefined') {
     if (url && url.trim()) {
@@ -1417,6 +1424,9 @@ export async function fetchPopularManga() {
   if (cached) return cached;
 
   const baseUrl = getApiBaseUrl();
+  if (!canUseBackendApi()) {
+    return FALLBACK_MANGA_CATALOG.map(formatMangaItem);
+  }
   try {
     const url = baseUrl ? `${baseUrl}/api/manga/popular` : '/api/manga/popular';
     const res = await fetch(url);
@@ -1541,13 +1551,28 @@ export async function fetchAniListDetails(id) {
     }`;
     const cleanId = parseInt(String(id).replace(/^anilist:/, ''), 10);
     if (isNaN(cleanId)) return null;
-    const res = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: q, variables: { id: cleanId } })
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
+    const bodyStr = JSON.stringify({ query: q, variables: { id: cleanId } });
+    let json = null;
+    if (typeof window !== 'undefined' && (window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork)) {
+      const page = await fetchClientPage('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        contentType: 'application/json',
+        body: bodyStr,
+        timeoutMs: 8000,
+      });
+      if (page.ok && page.text?.trim().startsWith('{')) {
+        json = JSON.parse(page.text);
+      }
+    } else {
+      const res = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: bodyStr,
+        signal: AbortSignal.timeout(7000),
+      });
+      if (res.ok) json = await res.json();
+    }
     const m = json?.data?.Media;
     if (!m) return null;
 
@@ -1614,20 +1639,22 @@ export async function searchManga(query = '') {
   if (cached) return cached;
 
   const baseUrl = getApiBaseUrl();
-  try {
-    const url = baseUrl
-      ? `${baseUrl}/api/manga/search?q=${encodeURIComponent(query.trim())}`
-      : `/api/manga/search?q=${encodeURIComponent(query.trim())}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (Array.isArray(data) && data.length > 0) {
-      const formatted = data.map(formatMangaItem);
-      setClientCached(cacheKey, formatted);
-      return formatted;
+  if (canUseBackendApi()) {
+    try {
+      const url = baseUrl
+        ? `${baseUrl}/api/manga/search?q=${encodeURIComponent(query.trim())}`
+        : `/api/manga/search?q=${encodeURIComponent(query.trim())}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (Array.isArray(data) && data.length > 0) {
+        const formatted = data.map(formatMangaItem);
+        setClientCached(cacheKey, formatted);
+        return formatted;
+      }
+    } catch (err) {
+      console.warn('searchManga API warning, matching fallback:', err);
     }
-  } catch (err) {
-    console.warn('searchManga API warning, matching fallback:', err);
   }
 
   // Client-side fallback filter
@@ -1817,7 +1844,7 @@ export function isRedundantChapterTitle(title, chapterNumber) {
   }
 
   const stripped = raw
-    .replace(/\b(chapter|ch|ep|episode|volume|vol|part)\b/gi, '')
+    .replace(/\b(chapter|chap|ch|ep|episode|volume|vol|part)\b/gi, '')
     .replace(/[^0-9a-z]/gi, '')
     .trim();
   const cleanCh = ch.replace(/[^0-9a-z]/gi, '').trim();
@@ -2134,67 +2161,14 @@ export async function fetchGenericExtensionDetails(mangaId) {
 
     const status = /completed/i.test(html.match(/(?:status|post-status)[\s\S]{0,120}/i)?.[0] || '') ? 'Completed' : 'Ongoing';
 
-    let targetHost = '';
-    try {
-      targetHost = new URL(targetUrl).hostname.replace(/^www\./, '');
-    } catch {}
-
-    const extractChLinks = (sourceHtml, isFragment = false) => {
-      const found = [];
-      const seenUrls = new Set();
-      const targetSeriesMatch = targetUrl.match(/\/(?:manga|series|comic|webtoon|manhwa|title)\/([^/?#]+)/i);
-      const targetSeriesSlug = targetSeriesMatch ? targetSeriesMatch[1].toLowerCase() : '';
-
-      let scanScope = sourceHtml;
-      if (!isFragment) {
-        const containerMatch = sourceHtml.match(/<ul[^>]+class=["'][^"']*row-content-chapter[^"']*["'][^>]*>([\s\S]*?)<\/ul>/i)
-          || sourceHtml.match(/<div[^>]+class=["'][^"']*(?:listing-chapters_wrap|version-chap|eplister|chapter-list|chapters-list)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)
-          || sourceHtml.match(/<div[^>]+id=["']chapterlist["'][^>]*>([\s\S]*?)<\/div>/i);
-        if (containerMatch && /<a\b/i.test(containerMatch[1])) {
-          scanScope = containerMatch[1];
-        }
-      }
-
-      const linkRegex = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,400}?)<\/a>/gi;
-
-      for (const m of scanScope.matchAll(linkRegex)) {
-        const href = m[1];
-        const text = decodeHtml(m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-        const chUrl = resolveExtUrl(href, targetUrl);
-        if (!chUrl || seenUrls.has(chUrl)) continue;
-
-        try {
-          const uHost = new URL(chUrl).hostname.replace(/^www\./, '');
-          if (targetHost && !uHost.endsWith(targetHost)) continue;
-        } catch {
-          continue;
-        }
-
-        if (chUrl.replace(/\/+$/, '') === targetUrl.replace(/\/+$/, '')) continue;
-        if (/\/(genre|tag|author|artist|login|register|wp-admin|wp-login|user|comment)/i.test(chUrl)) continue;
-        if (targetSeriesSlug) {
-          const chSeriesMatch = chUrl.match(/\/(?:manga|series|comic|webtoon|manhwa|title)\/([^/?#]+)\//i);
-          if (chSeriesMatch && chSeriesMatch[1].toLowerCase() !== targetSeriesSlug) continue;
-        }
-
-        const looksLikeChapter = /(?:chapter|ch[-_/]|\/c[0-9]|ep[-_]|\/read\/|\/view\/|\/g\/\d+\/\d+)/i.test(chUrl)
-          || /\b(?:chapter|ch\.?|ep\.?|episode)\s*[0-9]+/i.test(text);
-        if (!looksLikeChapter) continue;
-
-        seenUrls.add(chUrl);
-        const numMatch = text.match(/(?:chapter|ch\.?|ep\.?|episode)\s*([0-9]+(?:\.[0-9]+)?)/i)
-          || chUrl.match(/(?:chapter|ch|ep)[-_]?([0-9]+(?:\.[0-9]+)?)/i)
-          || chUrl.match(/\/c([0-9]+(?:\.[0-9]+)?)/i);
-        const chNum = numMatch ? numMatch[1] : String(found.length + 1);
-
-        found.push({
-          id: `ext_ch:${toBase64Url(homeUrl || targetUrl)}:${toBase64Url(chUrl)}`,
-          chapter: chNum,
-          title: isRedundantChapterTitle(text, chNum) ? '' : text,
-        });
-      }
-      return found;
-    };
+    const extractChLinks = (sourceHtml, isFragment = false) => extractGenericChapterLinksFromHtml(sourceHtml, {
+      targetUrl,
+      homeUrl,
+      isFragment,
+      resolveUrl: resolveExtUrl,
+      makeChapterId: (hUrl, cUrl) => `ext_ch:${toBase64Url(hUrl)}:${toBase64Url(cUrl)}`,
+      formatTitle: (text, chNum) => (isRedundantChapterTitle(text, chNum) ? '' : text),
+    });
 
     let rawChapters = extractChLinks(html, false);
 
@@ -2267,28 +2241,30 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
       setClientCached(cacheKey, extDetails);
       return extDetails;
     }
-    try {
-      const apiBase = getApiBaseUrl();
-      const url = apiBase
-        ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
-        : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
-      if (res.ok) {
-        const srv = await res.json();
-        if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
-          setClientCached(cacheKey, srv);
-          return srv;
+    if (canUseBackendApi()) {
+      try {
+        const apiBase = getApiBaseUrl();
+        const url = apiBase
+          ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
+          : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (res.ok) {
+          const srv = await res.json();
+          if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+            setClientCached(cacheKey, srv);
+            return srv;
+          }
+          if (srv && (!extDetails || (!extDetails.cloudflareBlocked && srv.cloudflareBlocked))) {
+            return {
+              ...(extDetails || {}),
+              ...srv,
+              cloudflareBlocked: Boolean(srv.cloudflareBlocked || extDetails?.cloudflareBlocked),
+              error: srv.error || extDetails?.error,
+            };
+          }
         }
-        if (srv && (!extDetails || (!extDetails.cloudflareBlocked && srv.cloudflareBlocked))) {
-          return {
-            ...(extDetails || {}),
-            ...srv,
-            cloudflareBlocked: Boolean(srv.cloudflareBlocked || extDetails?.cloudflareBlocked),
-            error: srv.error || extDetails?.error,
-          };
-        }
-      }
-    } catch {}
+      } catch {}
+    }
     // Strict Mihon isolation: never fall through to another catalog or SFW source for ext: items
     return extDetails || {
       id: mangaId,
@@ -2302,10 +2278,11 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
 
   // Dedicated Toonily (WordPress Madara) resolution — strict source isolation, never falls back to SFW
   if (String(mangaId || '').toLowerCase().startsWith('toonily:')) {
-    const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetwork);
+    const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork);
     let clientItem = null;
 
     const tryServerToonily = async () => {
+      if (!canUseBackendApi()) return null;
       const apiBase = getApiBaseUrl();
       const endpoints = apiBase
         ? [`${apiBase}/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`, `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`]
@@ -2404,28 +2381,30 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
         }
       } catch {}
     }
-    try {
-      const apiBase = getApiBaseUrl();
-      const url = apiBase
-        ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
-        : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
-      if (res.ok) {
-        const srv = await res.json();
-        if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
-          setClientCached(cacheKey, srv);
-          return srv;
+    if (canUseBackendApi()) {
+      try {
+        const apiBase = getApiBaseUrl();
+        const url = apiBase
+          ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
+          : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (res.ok) {
+          const srv = await res.json();
+          if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+            setClientCached(cacheKey, srv);
+            return srv;
+          }
+          if (srv && (!m18Item || (!m18Item.cloudflareBlocked && srv.cloudflareBlocked))) {
+            return {
+              ...(m18Item || {}),
+              ...srv,
+              cloudflareBlocked: Boolean(srv.cloudflareBlocked || m18Item?.cloudflareBlocked),
+              error: srv.error || m18Item?.error,
+            };
+          }
         }
-        if (srv && (!m18Item || (!m18Item.cloudflareBlocked && srv.cloudflareBlocked))) {
-          return {
-            ...(m18Item || {}),
-            ...srv,
-            cloudflareBlocked: Boolean(srv.cloudflareBlocked || m18Item?.cloudflareBlocked),
-            error: srv.error || m18Item?.error,
-          };
-        }
-      }
-    } catch {}
+      } catch {}
+    }
     // Strict Mihon isolation: never fall through to SFW sources when Manga18fx fails
     return m18Item || {
       id: mangaId,
@@ -2491,6 +2470,9 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
   // Always query live backend first for the latest chapters; fallback catalog is reserved strictly for network failure
 
   try {
+    if (!canUseBackendApi()) {
+      throw new Error('Local file origin without backend URL');
+    }
     const refreshQuery = refresh ? '&refresh=true' : '';
     const url = baseUrl 
       ? `${baseUrl}/api/manga/details?id=${encodeURIComponent(mangaId)}${refreshQuery}`
@@ -2636,6 +2618,66 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
     if (String(mangaId).startsWith('anilist:')) {
       const anilistItem = await fetchAniListDetails(mangaId);
       if (anilistItem) {
+        // Resolve playable chapters from enabled/accessible 18+ sources for adult AniList works instead of returning synthetic anilist_ch placeholders alone
+        if (anilistItem.isNsfw) {
+          const searchTitle = cleanTitle(anilistItem.englishTitle || anilistItem.title || '');
+          if (searchTitle) {
+            try {
+              // 1. Check MangaDex (18+) JSON API via fetchClientPage (works on Android OkHttp + Web)
+              const mdUrl = `https://api.mangadex.org/manga?title=${encodeURIComponent(searchTitle)}&limit=4&contentRating[]=erotica&contentRating[]=pornographic`;
+              const mdPage = await fetchClientPage(mdUrl, { referer: 'https://mangadex.org/', headers: { Accept: 'application/json' }, timeoutMs: 6500 });
+              if (mdPage.ok && mdPage.text?.trim().startsWith('{')) {
+                const mdJson = JSON.parse(mdPage.text);
+                const mdMatch = (mdJson?.data || []).find(item => {
+                  const candidate = item?.attributes?.title?.en || Object.values(item?.attributes?.title || {})[0] || '';
+                  return candidate && isAuthenticSeriesMatch(searchTitle, candidate);
+                });
+                if (mdMatch?.id) {
+                  const mdDetails = await fetchMangaDexDetailsClient(`md:${mdMatch.id}`);
+                  if (mdDetails && Array.isArray(mdDetails.chapters) && mdDetails.chapters.length > 0) {
+                    const resolved = {
+                      ...anilistItem,
+                      ...mdDetails,
+                      id: `md:${mdMatch.id}`,
+                      coverUrl: anilistItem.coverUrl || mdDetails.coverUrl,
+                      description: anilistItem.description || mdDetails.description,
+                      contentWarning: 'CONTENT_WARNING_NSFW',
+                      isNsfw: true,
+                    };
+                    setClientCached(cacheKey, resolved);
+                    return resolved;
+                  }
+                }
+              }
+            } catch {}
+            try {
+              // 2. Check Manga18fx search + chapters
+              const m18Search = await fetchClientPage(`https://manga18fx.com/search?q=${encodeURIComponent(searchTitle)}`, { referer: 'https://manga18fx.com/', timeoutMs: 6500 });
+              if (m18Search.ok && m18Search.html) {
+                const cardRegex = /<a[^>]+href=["'](?:https?:\/\/(?:www\.)?manga18fx\.com)?\/manga\/([^"#?/]+)\/?["']([^>]*)>/gi;
+                for (const cm of m18Search.html.matchAll(cardRegex)) {
+                  const foundSlug = cm[1];
+                  const tAttr = cm[2]?.match(/\btitle=["']([^"']+)["']/i)?.[1] || foundSlug.replace(/-/g, ' ');
+                  if (!isAuthenticSeriesMatch(searchTitle, tAttr)) continue;
+                  const m18Details = await fetchManga18fxDetailsClient(`m18:${foundSlug}`);
+                  if (m18Details && Array.isArray(m18Details.chapters) && m18Details.chapters.length > 0) {
+                    const resolved = {
+                      ...anilistItem,
+                      ...m18Details,
+                      id: m18Details.id,
+                      coverUrl: anilistItem.coverUrl || m18Details.coverUrl,
+                      description: anilistItem.description || m18Details.description,
+                      contentWarning: 'CONTENT_WARNING_NSFW',
+                      isNsfw: true,
+                    };
+                    setClientCached(cacheKey, resolved);
+                    return resolved;
+                  }
+                }
+              }
+            } catch {}
+          }
+        }
         setClientCached(cacheKey, anilistItem);
         return anilistItem;
       }
@@ -2899,9 +2941,13 @@ export async function fetchMangaDexDetailsClient(mangaId) {
   const cleanId = String(mangaId).replace(/^md:|^mangadex:/, '').trim();
   try {
     const mangaUrl = `https://api.mangadex.org/manga/${cleanId}?includes[]=cover_art&includes[]=author&includes[]=artist`;
-    const res = await fetch(mangaUrl);
-    if (!res.ok) return null;
-    const json = await res.json();
+    const mangaPage = await fetchClientPage(mangaUrl, {
+      referer: 'https://mangadex.org/',
+      headers: { Accept: 'application/json' },
+      timeoutMs: 8000,
+    });
+    if (!mangaPage.ok || !mangaPage.text?.trim().startsWith('{')) return null;
+    const json = JSON.parse(mangaPage.text);
     const item = json.data;
     if (!item) return null;
 
@@ -2929,9 +2975,13 @@ export async function fetchMangaDexDetailsClient(mangaId) {
     let rawChapters = [];
     try {
       const feedUrlEn = `https://api.mangadex.org/manga/${cleanId}/feed?translatedLanguage[]=en&order[chapter]=desc&limit=500&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic`;
-      const feedRes = await fetch(feedUrlEn);
-      if (feedRes.ok) {
-        const feedJson = await feedRes.json();
+      const feedPage = await fetchClientPage(feedUrlEn, {
+        referer: 'https://mangadex.org/',
+        headers: { Accept: 'application/json' },
+        timeoutMs: 8000,
+      });
+      if (feedPage.ok && feedPage.text?.trim().startsWith('{')) {
+        const feedJson = JSON.parse(feedPage.text);
         rawChapters = feedJson.data || [];
       }
     } catch {}
@@ -2939,9 +2989,13 @@ export async function fetchMangaDexDetailsClient(mangaId) {
     if (rawChapters.length === 0) {
       try {
         const feedUrlAll = `https://api.mangadex.org/manga/${cleanId}/feed?order[chapter]=desc&limit=500&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic`;
-        const feedResAll = await fetch(feedUrlAll);
-        if (feedResAll.ok) {
-          const feedJsonAll = await feedResAll.json();
+        const feedPageAll = await fetchClientPage(feedUrlAll, {
+          referer: 'https://mangadex.org/',
+          headers: { Accept: 'application/json' },
+          timeoutMs: 8000,
+        });
+        if (feedPageAll.ok && feedPageAll.text?.trim().startsWith('{')) {
+          const feedJsonAll = JSON.parse(feedPageAll.text);
           rawChapters = feedJsonAll.data || [];
         }
       } catch {}
@@ -3024,6 +3078,12 @@ export async function fetchMangaRecommendations(mangaId = '', genres = [], limit
 
     return candidates.slice(0, limit).map(formatMangaItem);
   };
+
+  if (!canUseBackendApi()) {
+    const fallbackList = getFilteredCatalog();
+    setClientCached(cacheKey, fallbackList);
+    return fallbackList;
+  }
 
   try {
     const url = baseUrl
@@ -3201,6 +3261,49 @@ export function isBlockedChallengeHtml(html, status = 200) {
   return false;
 }
 
+let kuronekoNetReqSeq = 0;
+
+function callAndroidBridgeAsync(targetUrl, method, referer, body, contentType, timeoutMs) {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || typeof window.AndroidBridge?.fetchNetworkAsync !== 'function') {
+      resolve(null);
+      return;
+    }
+    if (!window.__kuronekoPendingNet) {
+      window.__kuronekoPendingNet = new Map();
+    }
+    if (!window.__kuronekoResolveNet) {
+      window.__kuronekoResolveNet = (reqId, payloadStr) => {
+        const entry = window.__kuronekoPendingNet?.get(reqId);
+        if (!entry) return;
+        window.__kuronekoPendingNet.delete(reqId);
+        clearTimeout(entry.timer);
+        entry.resolve(payloadStr);
+      };
+    }
+    const reqId = `net_${Date.now()}_${++kuronekoNetReqSeq}`;
+    const timer = setTimeout(() => {
+      window.__kuronekoPendingNet?.delete(reqId);
+      resolve(JSON.stringify({ ok: false, status: 0, cloudflareBlocked: false, body: '', error: 'Native request timed out' }));
+    }, Math.max(4000, Math.min(timeoutMs + 3000, 15000)));
+    window.__kuronekoPendingNet.set(reqId, { resolve, timer });
+    try {
+      window.AndroidBridge.fetchNetworkAsync(
+        reqId,
+        targetUrl,
+        method,
+        referer || '',
+        body ? String(body) : '',
+        contentType || ''
+      );
+    } catch {
+      window.__kuronekoPendingNet.delete(reqId);
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
 export async function fetchClientPage(targetUrl, options = {}) {
   const safeTargetUrl = sanitizeSafeUrl(targetUrl, { allowHttp: true });
   if (!safeTargetUrl) {
@@ -3219,6 +3322,7 @@ export async function fetchClientPage(targetUrl, options = {}) {
   let sawCloudflare = false;
   let lastStatus = 0;
   let lastError = '';
+  let handledByNativeBridge = false;
 
   const noteBlocked = (status, errMsg) => {
     const st = Number(status) || 0;
@@ -3229,22 +3333,32 @@ export async function fetchClientPage(targetUrl, options = {}) {
     if (errMsg) lastError = errMsg;
   };
 
-  // 0. Android Native Bridge (Zero CORS, OkHttp CookieJar synced with WebView cookies + UA)
+  // 0. Android Native Bridge (non-blocking OkHttp dispatcher with WebView CookieJar + UA, zero CORS)
   if (typeof window !== 'undefined' && window.AndroidBridge) {
-    if (typeof window.AndroidBridge.fetchNetwork === 'function') {
+    if (typeof window.AndroidBridge.fetchNetworkAsync === 'function' || typeof window.AndroidBridge.fetchNetwork === 'function') {
+      handledByNativeBridge = true;
       try {
-        const rawJson = window.AndroidBridge.fetchNetwork(
-          targetUrl,
-          method,
-          referer || '',
-          body ? String(body) : '',
-          contentType || ''
-        );
+        const rawJson = typeof window.AndroidBridge.fetchNetworkAsync === 'function'
+          ? await callAndroidBridgeAsync(
+              targetUrl,
+              method,
+              referer || '',
+              body ? String(body) : '',
+              contentType || '',
+              timeoutMs
+            )
+          : window.AndroidBridge.fetchNetwork(
+              targetUrl,
+              method,
+              referer || '',
+              body ? String(body) : '',
+              contentType || ''
+            );
         if (rawJson) {
           const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
           const text = typeof parsed?.body === 'string' ? parsed.body : '';
           const blocked = Boolean(parsed?.cloudflareBlocked) || isBlockedChallengeHtml(text, parsed?.status);
-          if (!blocked && parsed?.ok && text && text.length > 80) {
+          if (!blocked && parsed?.ok && text && text.length > 40) {
             return {
               ok: true,
               status: parsed.status || 200,
@@ -3260,6 +3374,7 @@ export async function fetchClientPage(targetUrl, options = {}) {
         lastError = e?.message || 'Android native fetch error';
       }
     } else if (method.toUpperCase() === 'GET' && typeof window.AndroidBridge.fetchHtml === 'function') {
+      handledByNativeBridge = true;
       try {
         const bridgeHtml = window.AndroidBridge.fetchHtml(targetUrl);
         if (bridgeHtml && bridgeHtml.length > 200 && !isBlockedChallengeHtml(bridgeHtml, 200)) {
@@ -3272,6 +3387,22 @@ export async function fetchClientPage(targetUrl, options = {}) {
         console.warn('AndroidBridge.fetchHtml warning:', e);
       }
     }
+  }
+
+  // On Android native WebView (file://), never fall through to browser CORS fetches or slow external proxies once native OkHttp ran
+  const isNativeFileContext = handledByNativeBridge || (typeof window !== 'undefined' && window.location?.protocol === 'file:');
+  if (isNativeFileContext) {
+    return {
+      ok: false,
+      status: lastStatus || 0,
+      text: '',
+      html: '',
+      finalUrl: targetUrl,
+      cloudflareBlocked: sawCloudflare,
+      error: sawCloudflare
+        ? `Cloudflare / anti-bot check blocked this source (${lastStatus || 403}). Open the site in WebView to verify, then retry.`
+        : (lastError || 'Source did not return valid page content.'),
+    };
   }
 
   // 1. Direct fetch (same-origin / Capacitor / permissive CORS)
@@ -3502,57 +3633,10 @@ async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
       return { chapterId, totalPages: pages.length, pages, sourceUrl: targetUrl };
     }
 
-    const rawImages = [];
-    const seen = new Set();
-    const pushImg = (src) => {
-      const resolved = resolveExtUrl(src, targetUrl);
-      if (!resolved || resolved.startsWith('data:')) return;
-      const lower = resolved.toLowerCase();
-      if (
-        lower.includes('logo') ||
-        lower.includes('favicon') ||
-        lower.includes('avatar') ||
-        lower.includes('banner') ||
-        lower.includes('spinner') ||
-        lower.includes('loading') ||
-        lower.includes('search-loading') ||
-        lower.includes('1x1') ||
-        lower.includes('/themes/') ||
-        lower.includes('gravatar.com') ||
-        /\/images\/manhwa18\.png$/i.test(lower)
-      ) {
-        return;
-      }
-      if (!seen.has(resolved)) {
-        seen.add(resolved);
-        rawImages.push(resolved);
-      }
-    };
-
-    // 1. Check MangaStream ts_reader / embedded JSON image arrays
-    const tsMatch = html.match(/ts_reader\.run\(\s*(\{[\s\S]*?\})\s*\)/i)
-      || html.match(/"images"\s*:\s*(\[[^\]]+\])/i);
-    if (tsMatch) {
-      for (const um of tsMatch[1].matchAll(/["'](https?:[^"']+\.(?:jpg|jpeg|png|webp|avif|gif)[^"']*)["']/gi)) {
-        pushImg(um[1].replace(/\\\//g, '/'));
-      }
-    }
-
-    // 2. Narrow to reader container if present, else scan full HTML
-    if (rawImages.length === 0) {
-      const containerMatch = html.match(/<div[^>]+(?:class|id)=["'][^"']*(?:reading-content|readerarea|container-chapter-reader|chapter-content|chapter_content|page-break|image-container)[^"']*["'][^>]*>([\s\S]*?)<\/section>|<div[^>]+(?:class|id)=["'][^"']*(?:reading-content|readerarea|container-chapter-reader)[^"']*["'][^>]*>([\s\S]{0,60000})/i);
-      const scanHtml = containerMatch ? (containerMatch[1] || containerMatch[2] || html) : html;
-
-      for (const m of scanHtml.matchAll(/<img\b[^>]*>/gi)) {
-        const src = extractBestImgUrlFromTag(m[0], targetUrl);
-        if (!src) continue;
-        const looksLikePage = /\.(?:jpg|jpeg|png|webp|avif)/i.test(src)
-          || /\/(?:chapter|galleries|manga|comic|webtoon|uploads|media|cdn|images)\//i.test(src);
-        if (containerMatch || looksLikePage) {
-          pushImg(src);
-        }
-      }
-    }
+    const rawImages = extractGenericReaderImagesFromHtml(html, {
+      targetUrl,
+      resolveUrl: resolveExtUrl,
+    });
 
     if (rawImages.length > 0) {
       const pages = rawImages.map((imgUrl, idx) => ({
@@ -3603,6 +3687,7 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     }
 
     const tryServerRead = async () => {
+      if (!canUseBackendApi()) return null;
       const qRead = `chapterId=${encodeURIComponent(chapterId || '')}&mangaId=${encodeURIComponent(mangaId || '')}&ch=${encodeURIComponent(chapterNumber || '')}`;
       const endpoints = baseUrl
         ? [`${baseUrl}/api/toonily?action=read&${qRead}`, `${baseUrl}/api/manga/read?${qRead}`]
@@ -3659,21 +3744,23 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     if (extPages && Array.isArray(extPages.pages) && extPages.pages.length > 0) {
       return extPages;
     }
-    try {
-      const apiUrl = baseUrl
-        ? `${baseUrl}/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`
-        : `/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`;
-      const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.pages) && data.pages.length > 0) {
-          if (baseUrl) {
-            data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url }));
+    if (canUseBackendApi()) {
+      try {
+        const apiUrl = baseUrl
+          ? `${baseUrl}/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`
+          : `/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`;
+        const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.pages) && data.pages.length > 0) {
+            if (baseUrl) {
+              data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url }));
+            }
+            return data;
           }
-          return data;
         }
-      }
-    } catch {}
+      } catch {}
+    }
     return {
       chapterId,
       totalPages: 0,
@@ -3699,36 +3786,38 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000); // 20s timeout
+  if (canUseBackendApi()) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000); // 20s timeout
 
-  try {
-    const qParams = new URLSearchParams({
-      chapterId: chapterId || '',
-      mangaId: mangaId || '',
-      ch: chapterNumber || '',
-      title: mangaTitle || '',
-    });
-    const url = baseUrl
-      ? `${baseUrl}/api/manga/read?${qParams.toString()}`
-      : `/api/manga/read?${qParams.toString()}`;
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      if (data && Array.isArray(data.pages) && data.pages.length > 0) {
-        if (baseUrl) {
-          data.pages = data.pages.map((p) => ({
-            ...p,
-            url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url,
-          }));
+    try {
+      const qParams = new URLSearchParams({
+        chapterId: chapterId || '',
+        mangaId: mangaId || '',
+        ch: chapterNumber || '',
+        title: mangaTitle || '',
+      });
+      const url = baseUrl
+        ? `${baseUrl}/api/manga/read?${qParams.toString()}`
+        : `/api/manga/read?${qParams.toString()}`;
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.pages) && data.pages.length > 0) {
+          if (baseUrl) {
+            data.pages = data.pages.map((p) => ({
+              ...p,
+              url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url,
+            }));
+          }
+          return data;
         }
-        return data;
       }
+    } catch (err) {
+      clearTimeout(timer);
+      console.warn('fetchChapterPages API warning, attempting client-side resolution:', err.message);
     }
-  } catch (err) {
-    clearTimeout(timer);
-    console.warn('fetchChapterPages API warning, attempting client-side resolution:', err.message);
   }
 
   // Client-side direct resolution on static hosting
@@ -4026,9 +4115,13 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
   if (chapterId && (chapterId.startsWith('md_ch:') || chapterId.startsWith('md:'))) {
     const cleanId = chapterId.replace(/^md_ch:|^md:/, '');
     try {
-      const res = await fetch(`https://api.mangadex.org/at-home/server/${cleanId}`);
-      if (res.ok) {
-        const json = await res.json();
+      const atHomePage = await fetchClientPage(`https://api.mangadex.org/at-home/server/${cleanId}`, {
+        referer: 'https://mangadex.org/',
+        headers: { Accept: 'application/json' },
+        timeoutMs: 8000,
+      });
+      if (atHomePage.ok && atHomePage.text?.trim().startsWith('{')) {
+        const json = JSON.parse(atHomePage.text);
         const bUrl = json.baseUrl;
         const hash = json.chapter?.hash;
         const useDataSaver = Array.isArray(json.chapter?.dataSaver) && json.chapter.dataSaver.length > 0;
@@ -4138,17 +4231,32 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
       const anilistId = aniIdMatch ? parseInt(aniIdMatch[1], 10) : null;
       if (anilistId && !isNaN(anilistId)) {
         try {
-          const aniRes = await fetch('https://graphql.anilist.co', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(4000),
-            body: JSON.stringify({
-              query: `query ($id: Int) { Media(id: $id, type: MANGA) { isAdult title { romaji english userPreferred native } synonyms } }`,
-              variables: { id: anilistId }
-            })
+          const aniGqlBody = JSON.stringify({
+            query: `query ($id: Int) { Media(id: $id, type: MANGA) { isAdult title { romaji english userPreferred native } synonyms } }`,
+            variables: { id: anilistId }
           });
-          if (aniRes.ok) {
-            const aniJson = await aniRes.json();
+          let aniJson = null;
+          if (typeof window !== 'undefined' && (window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork)) {
+            const aniPage = await fetchClientPage('https://graphql.anilist.co', {
+              method: 'POST',
+              headers: { Accept: 'application/json' },
+              contentType: 'application/json',
+              body: aniGqlBody,
+              timeoutMs: 6000,
+            });
+            if (aniPage.ok && aniPage.text?.trim().startsWith('{')) {
+              aniJson = JSON.parse(aniPage.text);
+            }
+          } else {
+            const aniRes = await fetch('https://graphql.anilist.co', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: AbortSignal.timeout(4000),
+              body: aniGqlBody,
+            });
+            if (aniRes.ok) aniJson = await aniRes.json();
+          }
+          if (aniJson) {
             const media = aniJson?.data?.Media;
             if (media) {
               isAdultAniList = Boolean(media.isAdult);
@@ -4208,24 +4316,24 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
       // Strictly erotica/pornographic MangaDex check only — never fall into SFW WeebCentral/MangaKatana
       for (const cTitle of finalCandidates) {
         try {
-          const mdRes = await fetch(`https://api.mangadex.org/manga?title=${encodeURIComponent(cTitle)}&limit=3&contentRating[]=erotica&contentRating[]=pornographic`, { signal: AbortSignal.timeout(4000) });
-          if (mdRes.ok) {
-            const mdJson = await mdRes.json();
+          const mdPage = await fetchClientPage(`https://api.mangadex.org/manga?title=${encodeURIComponent(cTitle)}&limit=3&contentRating[]=erotica&contentRating[]=pornographic`, { referer: 'https://mangadex.org/', headers: { Accept: 'application/json' }, timeoutMs: 5500 });
+          if (mdPage.ok && mdPage.text?.trim().startsWith('{')) {
+            const mdJson = JSON.parse(mdPage.text);
             for (const item of (mdJson?.data || [])) {
               const mdTitle = item.attributes?.title?.en || Object.values(item.attributes?.title || {})[0] || '';
               if (mdTitle && !isAuthenticSeriesMatch(cTitle, mdTitle) && !isAuthenticSeriesMatch(mangaTitle || title, mdTitle)) continue;
-              const feedRes = await fetch(`https://api.mangadex.org/manga/${item.id}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=300&contentRating[]=erotica&contentRating[]=pornographic`, { signal: AbortSignal.timeout(4000) });
-              if (feedRes.ok) {
-                const feedJson = await feedRes.json();
+              const feedPage = await fetchClientPage(`https://api.mangadex.org/manga/${item.id}/feed?translatedLanguage[]=en&order[chapter]=asc&limit=300&contentRating[]=erotica&contentRating[]=pornographic`, { referer: 'https://mangadex.org/', headers: { Accept: 'application/json' }, timeoutMs: 5500 });
+              if (feedPage.ok && feedPage.text?.trim().startsWith('{')) {
+                const feedJson = JSON.parse(feedPage.text);
                 const foundCh = (feedJson?.data || []).find(c => {
                   if (c.attributes?.pages === 0 || c.attributes?.externalUrl) return false;
                   const chAttr = c.attributes?.chapter;
                   return chAttr === cleanTargetCh || parseFloat(chAttr) === parseFloat(cleanTargetCh);
                 });
                 if (foundCh) {
-                  const atHomeRes = await fetch(`https://api.mangadex.org/at-home/server/${foundCh.id}`, { signal: AbortSignal.timeout(4000) });
-                  if (atHomeRes.ok) {
-                    const atHomeJson = await atHomeRes.json();
+                  const atHomePage = await fetchClientPage(`https://api.mangadex.org/at-home/server/${foundCh.id}`, { referer: 'https://mangadex.org/', headers: { Accept: 'application/json' }, timeoutMs: 5500 });
+                  if (atHomePage.ok && atHomePage.text?.trim().startsWith('{')) {
+                    const atHomeJson = JSON.parse(atHomePage.text);
                     const bUrl = atHomeJson.baseUrl;
                     const hash = atHomeJson.chapter?.hash;
                     const useDataSaver = Array.isArray(atHomeJson.chapter?.dataSaver) && atHomeJson.chapter.dataSaver.length > 0;
@@ -4645,6 +4753,7 @@ function formatMangaItem(item) {
  * Fetch Real-time Manga News & Updates
  */
 export async function fetchMangaNews(title = '', limit = 10) {
+  if (!canUseBackendApi()) return [];
   try {
     const baseUrl = getApiBaseUrl();
     const q = title ? `?title=${encodeURIComponent(title)}&limit=${limit}` : `?limit=${limit}`;
