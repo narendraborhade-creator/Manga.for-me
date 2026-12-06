@@ -12,8 +12,9 @@ import android.widget.FrameLayout
 import android.widget.ProgressBar
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.example.kuroneko.data.MangaRepository
 import java.net.URI
@@ -29,10 +30,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Set status bar & navigation bar to transparent/dark matching KuroNeko theme #080A11
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.parseColor("#080A11")
-        window.navigationBarColor = Color.parseColor("#080A11")
+        // Edge-to-edge dark system bars matching KuroNeko theme #080A11
+        val darkBar = SystemBarStyle.dark(Color.parseColor("#080A11"))
+        enableEdgeToEdge(statusBarStyle = darkBar, navigationBarStyle = darkBar)
 
         repository = MangaRepository(this)
 
@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
         rootLayout.addView(webView)
         rootLayout.addView(progressBar)
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
@@ -74,11 +74,19 @@ class MainActivity : ComponentActivity() {
 
         configureWebView()
 
-        // Handle modern Android Back button: navigate inside web history first!
+        // Handle modern Android Back button: step back through in-app overlays/tabs before web history or exit!
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript("Boolean(window.__kuronekoStepBack && window.__kuronekoStepBack())") { result ->
+                        if (result == "true") return@evaluateJavascript
+                        if (webView.canGoBack()) {
+                            webView.goBack()
+                        } else {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
+                    }
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -96,7 +104,6 @@ class MainActivity : ComponentActivity() {
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.allowFileAccess = true
         settings.allowContentAccess = true
         // Required for Vite ES module (<script type="module">) bundles loaded from file:///android_asset/www/
@@ -223,7 +230,10 @@ class MainActivity : ComponentActivity() {
                 if (target.isNullOrBlank()) {
                     val idx = urlStr.indexOf("url=")
                     if (idx != -1) {
-                        val raw = urlStr.substring(idx + 4).substringBefore("&_reload=").substringBefore("&_retry=")
+                        val raw = urlStr.substring(idx + 4)
+                            .substringBefore("&_reload=")
+                            .substringBefore("&_retry=")
+                            .substringBefore('#')
                         target = Uri.decode(raw)
                     }
                 }
@@ -245,6 +255,17 @@ class MainActivity : ComponentActivity() {
                     return super.shouldInterceptRequest(view, request)
                 }
                 val urlStr = uri.toString()
+                val host = uri.host?.lowercase().orEmpty()
+
+                // Serve saved native offline chapter images directly from internal filesDir
+                if (uri.scheme.equals("https", ignoreCase = true) && host == "kuroneko.offline") {
+                    val segs = uri.pathSegments
+                    if (segs.size == 2) {
+                        val offlineResp = repository.openOfflineImageStream(segs[0], segs[1])
+                        if (offlineResp != null) return offlineResp
+                    }
+                    return null
+                }
 
                 // Intercept /api/image-proxy?url=... and images.weserv.nl/?url=...
                 if (urlStr.contains("/api/image-proxy") ||
@@ -259,7 +280,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Intercept direct manga & extension CDN image domains to supply canonical origin Referer & User-Agent
-                val host = uri.host?.lowercase().orEmpty()
                 if (isInterceptedCdnHost(host)) {
                     val resp = repository.fetchImageStream(urlStr)
                     if (resp != null) return resp
@@ -274,6 +294,8 @@ class MainActivity : ComponentActivity() {
                 val scheme = uri.scheme?.lowercase().orEmpty()
                 val host = uri.host?.lowercase().orEmpty()
                 val cleanPath = uri.path?.lowercase().orEmpty()
+
+                if (host == "kuroneko.offline") return true
 
                 // Keep bundled app assets strictly scoped to /android_asset/www/ without path traversal
                 if (scheme == "file") {

@@ -21,8 +21,9 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 
 /**
@@ -39,9 +40,8 @@ class SourceWebViewActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.parseColor("#0B0E17")
-        window.navigationBarColor = Color.parseColor("#0B0E17")
+        val darkBar = SystemBarStyle.dark(Color.parseColor("#0B0E17"))
+        enableEdgeToEdge(statusBarStyle = darkBar, navigationBarStyle = darkBar)
 
         val initialUrl = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
         val initialTitle = intent.getStringExtra(EXTRA_TITLE)?.trim().orEmpty().ifBlank { "Source Browser" }
@@ -61,7 +61,7 @@ class SourceWebViewActivity : ComponentActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
@@ -177,7 +177,6 @@ class SourceWebViewActivity : ComponentActivity() {
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.databaseEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.allowFileAccessFromFileURLs = false

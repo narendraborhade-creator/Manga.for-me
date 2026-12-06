@@ -24,6 +24,7 @@ import {
   parseNsfwListingHtml,
 } from '../server/nsfwParsers.js';
 import { isNsfwSource } from '../src/services/extensionManager.js';
+import { getOfflineStorageStats } from '../src/services/downloadManager.js';
 
 test('cleanTitle preserves intra-word hyphens and strips chapter/manga suffixes', () => {
   assert.equal(cleanTitle('D.Gray-man'), 'D.Gray-man');
@@ -194,4 +195,12 @@ test('nsfwParsers extracts Manhwa18.net Inertia props, HentaiFox g_title heading
     targetUrl: 'https://manhwa18.com/manga/sextudy-group/chap-110-49',
   });
   assert.deepEqual(m18Imgs, ['https://min.manhwa18.net/manhwa18/vnwa/chapters/99846/page1.jpg']);
+});
+
+test('getOfflineStorageStats returns numeric defaults safely in headless environments', async () => {
+  const stats = await getOfflineStorageStats();
+  assert.equal(typeof stats.chapters, 'number');
+  assert.equal(typeof stats.pages, 'number');
+  assert.equal(typeof stats.nativeBytes, 'number');
+  assert.equal(typeof stats.freeBytes, 'number');
 });

@@ -76,4 +76,18 @@ class MangaRepositoryAndSecurityTest {
         val dataOnly = """src="data:image/svg+xml;base64,AAA" """
         assertEquals("", MangaRepository.extractBestImgUrlFromTag(dataOnly, "https://toonily.com"))
     }
+
+    @Test
+    fun offlineStorageHelpers_hashKeysValidateSegmentsAndInferMime() {
+        val hashA = MangaRepository.hashChapterKey("ext_ch:home:ch1")
+        val hashB = MangaRepository.hashChapterKey("ext_ch:home:ch1")
+        assertEquals(64, hashA.length)
+        assertEquals(hashA, hashB)
+        assertTrue(MangaRepository.isSafeOfflinePathSegment(hashA, hex64 = true))
+        assertFalse(MangaRepository.isSafeOfflinePathSegment("../etc", hex64 = false))
+        assertFalse(MangaRepository.isSafeOfflinePathSegment("short_hash", hex64 = true))
+        assertTrue(MangaRepository.isSafeOfflinePathSegment("page_0001.webp", hex64 = false))
+        assertEquals("image/webp", MangaRepository.mimeTypeFromExtension("page_0001.webp"))
+        assertEquals("image/avif", MangaRepository.mimeTypeFromExtension("page_0002.avif"))
+    }
 }

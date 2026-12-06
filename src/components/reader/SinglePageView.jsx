@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '../../services/mangaApi';
+import { fetchNativeImageFallbackAsync } from '../../services/downloadManager';
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronLeft, ChevronRight, RotateCw } from 'lucide-react';
 
@@ -11,18 +12,14 @@ function getProxyUrl(raw) {
   return `/api/image-proxy?url=${encodeURIComponent(raw)}`;
 }
 
-function resolveFallbackImageSrc({ page, currentSrc, sourceUrl, retryRef }) {
+async function resolveFallbackImageSrc({ page, currentSrc, sourceUrl, retryRef }) {
   if (!page) return null;
   const targetUrl = page.originalUrl || page.url || '';
   if (retryRef.current === 0) {
     retryRef.current = 1;
-    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
-      try {
-        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, sourceUrl || '');
-        if (b64 && b64.startsWith('data:image/')) {
-          return b64;
-        }
-      } catch {}
+    if (/^https?:\/\//i.test(targetUrl)) {
+      const b64 = await fetchNativeImageFallbackAsync(targetUrl, sourceUrl || '');
+      if (b64) return b64;
     }
     if (getApiBaseUrl() || (typeof window !== 'undefined' && window.AndroidBridge)) {
       return getProxyUrl(targetUrl);
@@ -89,20 +86,18 @@ export default function SinglePageView({
     }
   }, [curPage, secondPage, singlePageNum, chapterId]);
 
-  const handleManualReload = () => {
+  const handleManualReload = async () => {
     if (!curPage) return;
     setIsReloading(true);
     setHasError(false);
     retriedCountRef.current += 1;
     const targetUrl = curPage.originalUrl || curPage.url;
-    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
-      try {
-        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, chapterSourceUrl);
-        if (b64 && b64.startsWith('data:image/')) {
-          setCurrentSrc(b64);
-          return;
-        }
-      } catch {}
+    if (/^https?:\/\//i.test(targetUrl)) {
+      const b64 = await fetchNativeImageFallbackAsync(targetUrl, chapterSourceUrl);
+      if (b64) {
+        setCurrentSrc(b64);
+        return;
+      }
     }
     const proxyUrl = getProxyUrl(targetUrl);
     const sep = proxyUrl.includes('?') ? '&' : '?';
@@ -110,8 +105,8 @@ export default function SinglePageView({
     setCurrentSrc(newSrc);
   };
 
-  const handleImageError = () => {
-    const nextSrc = resolveFallbackImageSrc({
+  const handleImageError = async () => {
+    const nextSrc = await resolveFallbackImageSrc({
       page: curPage,
       currentSrc,
       sourceUrl: chapterSourceUrl,
@@ -126,8 +121,8 @@ export default function SinglePageView({
     setIsLoaded(false);
   };
 
-  const handleSecondImageError = () => {
-    const nextSrc = resolveFallbackImageSrc({
+  const handleSecondImageError = async () => {
+    const nextSrc = await resolveFallbackImageSrc({
       page: secondPage,
       currentSrc: secondSrc,
       sourceUrl: chapterSourceUrl,

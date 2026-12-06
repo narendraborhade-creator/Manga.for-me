@@ -13,6 +13,98 @@ const INDEX_STORAGE_KEY = 'kuroneko_downloaded_chapters_v1';
 // In-memory cache of created Blob Object URLs + memory fallback index if localStorage quota fills
 const objectUrlCache = new Map();
 let memoryDownloadIndex = null;
+let persistenceRequested = false;
+
+async function ensurePersistentStorage() {
+  if (persistenceRequested) return;
+  persistenceRequested = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      const already = typeof navigator.storage.persisted === 'function' ? await navigator.storage.persisted() : false;
+      if (!already) await navigator.storage.persist();
+    }
+  } catch {}
+}
+
+let bridgeImageSeq = 0;
+const pendingBridgeResolvers = {
+  __kuronekoResolveImg: new Map(),
+  __kuronekoResolveOffline: new Map(),
+};
+
+function callBridgeAsyncHelper(resolverName, invokeBridgeFn, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined') {
+      resolve('');
+      return;
+    }
+    const map = pendingBridgeResolvers[resolverName] || (pendingBridgeResolvers[resolverName] = new Map());
+    if (typeof window[resolverName] !== 'function') {
+      window[resolverName] = (reqId, payload) => {
+        const entry = map.get(reqId);
+        if (!entry) return;
+        map.delete(reqId);
+        clearTimeout(entry.timer);
+        entry.resolve(typeof payload === 'string' ? payload : '');
+      };
+    }
+
+    bridgeImageSeq += 1;
+    const reqId = `img_${Date.now()}_${bridgeImageSeq}`;
+    const timer = setTimeout(() => {
+      if (map.has(reqId)) {
+        map.delete(reqId);
+        resolve('');
+      }
+    }, timeoutMs);
+
+    map.set(reqId, { resolve, timer });
+    try {
+      invokeBridgeFn(reqId);
+    } catch {
+      map.delete(reqId);
+      clearTimeout(timer);
+      resolve('');
+    }
+  });
+}
+
+/**
+ * Non-blocking Android OkHttp Base64 image fallback (avoids blocking JavaBridge UI thread).
+ */
+export async function fetchNativeImageFallbackAsync(imageUrl, refererHint = '', timeoutMs = 18000) {
+  const cleanUrl = String(imageUrl || '').trim();
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl) || typeof window === 'undefined' || !window.AndroidBridge) {
+    return '';
+  }
+  if (typeof window.AndroidBridge.fetchImageBase64Async === 'function') {
+    const res = await callBridgeAsyncHelper(
+      '__kuronekoResolveImg',
+      (reqId) => window.AndroidBridge.fetchImageBase64Async(reqId, cleanUrl, refererHint || ''),
+      timeoutMs
+    );
+    if (res && res.startsWith('data:image/')) return res;
+  }
+  if (typeof window.AndroidBridge.fetchImageBase64 === 'function') {
+    try {
+      const b64 = window.AndroidBridge.fetchImageBase64(cleanUrl, refererHint || '');
+      if (b64 && b64.startsWith('data:image/')) return b64;
+    } catch {}
+  }
+  return '';
+}
+
+async function saveOfflinePageViaBridge(chapterId, pageNumber, imageUrl, refererHint = '') {
+  if (typeof window === 'undefined' || typeof window.AndroidBridge?.saveOfflinePageAsync !== 'function') {
+    return '';
+  }
+  const url = await callBridgeAsyncHelper(
+    '__kuronekoResolveOffline',
+    (reqId) => window.AndroidBridge.saveOfflinePageAsync(reqId, chapterId, pageNumber, imageUrl, refererHint || ''),
+    45000
+  );
+  return url && url.startsWith('https://kuroneko.offline/') ? url : '';
+}
 
 function readDownloadIndex() {
   try {
@@ -224,7 +316,7 @@ function unwrapProxyImageUrl(url) {
   return url;
 }
 
-async function fetchPageForOffline(page, idx, refererHint = '') {
+async function fetchPageForOffline(page, idx, refererHint = '', chapterId = '') {
   const pageNumber = page?.pageNumber || idx + 1;
   const pageUrl = String(page?.url || '').trim();
   const rawUrl = String(page?.originalUrl || unwrapProxyImageUrl(pageUrl) || pageUrl).trim();
@@ -236,19 +328,29 @@ async function fetchPageForOffline(page, idx, refererHint = '') {
     return { pageNumber, dataUrl: pageUrl, originalUrl: rawUrl };
   }
 
-  // 1. Android Native Bridge (zero CORS binary fetch via OkHttp)
+  // 1a. Android Native Disk Offline Storage (unlimited internal filesDir, zero Base64/IndexedDB bloat)
+  if (
+    chapterId &&
+    typeof window !== 'undefined' &&
+    typeof window.AndroidBridge?.saveOfflinePageAsync === 'function' &&
+    /^https?:\/\//i.test(rawUrl)
+  ) {
+    const offlineUrl = await saveOfflinePageViaBridge(chapterId, pageNumber, rawUrl, refererHint);
+    if (offlineUrl) {
+      return { pageNumber, offlineUrl, originalUrl: rawUrl };
+    }
+  }
+
+  // 1b. Android Native Bridge fallback (non-blocking OkHttp data URI)
   if (
     typeof window !== 'undefined' &&
     window.AndroidBridge &&
-    typeof window.AndroidBridge.fetchImageBase64 === 'function' &&
     /^https?:\/\//i.test(rawUrl)
   ) {
-    try {
-      const b64 = window.AndroidBridge.fetchImageBase64(rawUrl, refererHint || '');
-      if (typeof b64 === 'string' && b64.startsWith('data:') && b64.length > 32) {
-        return { pageNumber, dataUrl: b64, originalUrl: rawUrl };
-      }
-    } catch {}
+    const b64 = await fetchNativeImageFallbackAsync(rawUrl, refererHint || '', 25000);
+    if (b64) {
+      return { pageNumber, dataUrl: b64, originalUrl: rawUrl };
+    }
   }
 
   // 2. Browser / Local Server Blob Fetch
@@ -306,6 +408,7 @@ export async function downloadChapterOffline(manga, chapter, onProgress = null) 
   }
 
   try {
+    ensurePersistentStorage();
     const { fetchChapterPages } = await import('./mangaApi.js');
     const pageData = await fetchChapterPages(
       chapterId,
@@ -330,14 +433,14 @@ export async function downloadChapterOffline(manga, chapter, onProgress = null) 
     let nextIndex = 0;
     let completed = 0;
 
-    const workerCount = Math.min(3, total);
+    const workerCount = Math.min(4, total);
     let abortedOnError = false;
     const workers = Array.from({ length: workerCount }, async () => {
       while (nextIndex < total && !abortedOnError) {
         const currentIdx = nextIndex++;
-        let fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint);
+        let fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint, chapterId);
         if (!fetched) {
-          fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint);
+          fetched = await fetchPageForOffline(rawPages[currentIdx], currentIdx, refererHint, chapterId);
         }
         if (!fetched) {
           abortedOnError = true;
@@ -451,7 +554,9 @@ export async function getOfflineChapterPages(chapterId) {
       const p = record.pages[i];
       if (!p) continue;
       let url = '';
-      if (p.dataUrl) {
+      if (p.offlineUrl) {
+        url = p.offlineUrl;
+      } else if (p.dataUrl) {
         url = p.dataUrl;
       } else if (typeof Blob !== 'undefined' && p.blob instanceof Blob) {
         const cacheKey = `${cleanId}::${p.pageNumber || i + 1}`;
@@ -589,6 +694,9 @@ export async function deleteDownloadedChapter(chapterId) {
   if (!cleanId) return false;
 
   revokeChapterObjectUrls(cleanId);
+  try {
+    window?.AndroidBridge?.deleteOfflineChapter?.(cleanId);
+  } catch {}
   await idbDeleteChapter(cleanId);
 
   const index = readDownloadIndex();
@@ -618,6 +726,9 @@ export async function deleteDownloadedManga(mangaId) {
   try {
     for (const chId of toDelete) {
       revokeChapterObjectUrls(chId);
+      try {
+        window?.AndroidBridge?.deleteOfflineChapter?.(chId);
+      } catch {}
       await idbDeleteChapter(chId);
       delete index[chId];
     }
@@ -626,6 +737,35 @@ export async function deleteDownloadedManga(mangaId) {
     dispatchDownloadsUpdated();
   }
   return true;
+}
+
+/**
+ * Retrieve storage usage & free-space statistics across native disk and browser storage.
+ */
+export async function getOfflineStorageStats() {
+  const index = readDownloadIndex();
+  const entries = Object.values(index).filter((m) => m && m.chapterId);
+  let nativeStats = null;
+  if (typeof window !== 'undefined' && typeof window.AndroidBridge?.getOfflineStorageStats === 'function') {
+    try {
+      const raw = window.AndroidBridge.getOfflineStorageStats();
+      if (raw && raw.trim().startsWith('{')) nativeStats = JSON.parse(raw);
+    } catch {}
+  }
+  let webEstimate = null;
+  if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
+    try {
+      webEstimate = await navigator.storage.estimate();
+    } catch {}
+  }
+  return {
+    chapters: entries.length,
+    pages: entries.reduce((sum, item) => sum + (Number(item.pageCount) || 0), 0),
+    nativeBytes: Number(nativeStats?.totalBytes || 0),
+    freeBytes: Number(nativeStats?.freeBytes || 0),
+    quotaBytes: Number(webEstimate?.quota || 0),
+    usageBytes: Number(webEstimate?.usage || 0),
+  };
 }
 
 /**

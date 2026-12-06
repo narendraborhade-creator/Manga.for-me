@@ -22,8 +22,16 @@ export default class ErrorBoundary extends Component {
 
   handleResetAndReload = () => {
     try {
-      // Clear app state in localStorage but preserve backup if feasible
-      localStorage.clear();
+      // Clear transient API/extension caches while preserving library bookmarks, reading history, and downloads
+      if (typeof localStorage !== 'undefined') {
+        const transientPrefixes = ['mihon_repo_cache_', 'manga_api_cache_', 'kuroneko_cache_'];
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (key && transientPrefixes.some((p) => key.startsWith(p))) {
+            localStorage.removeItem(key);
+          }
+        }
+      }
       window.location.href = window.location.origin + window.location.pathname;
     } catch {
       window.location.reload();

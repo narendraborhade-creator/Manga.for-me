@@ -1,4 +1,5 @@
 import { getApiBaseUrl, isRedundantChapterTitle } from '../../services/mangaApi';
+import { fetchNativeImageFallbackAsync } from '../../services/downloadManager';
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronLeft, ChevronRight, Loader2, AlertCircle, RotateCw, Check, Home, Sparkles } from 'lucide-react';
 
@@ -27,21 +28,19 @@ function WebtoonPageItem({ p, ch, idx, settings }) {
     return `/api/image-proxy?url=${encodeURIComponent(raw)}`;
   };
 
-  const handleManualReload = (e) => {
+  const handleManualReload = async (e) => {
     e.stopPropagation();
     setIsReloading(true);
     setHasError(false);
     setIsLoaded(false);
     retriedCountRef.current += 1;
     const targetUrl = p.originalUrl || p.url;
-    if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
-      try {
-        const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, ch?.sourceUrl || '');
-        if (b64 && b64.startsWith('data:image/')) {
-          setCurrentSrc(b64);
-          return;
-        }
-      } catch {}
+    if (/^https?:\/\//i.test(targetUrl)) {
+      const b64 = await fetchNativeImageFallbackAsync(targetUrl, ch?.sourceUrl || '');
+      if (b64) {
+        setCurrentSrc(b64);
+        return;
+      }
     }
     const proxyUrl = getProxyUrl(targetUrl);
     const sep = proxyUrl.includes('?') ? '&' : '?';
@@ -49,18 +48,16 @@ function WebtoonPageItem({ p, ch, idx, settings }) {
     setCurrentSrc(newSrc);
   };
 
-  const handleImageError = () => {
+  const handleImageError = async () => {
     const targetUrl = p.originalUrl || p.url || '';
     if (retriedCountRef.current === 0) {
       retriedCountRef.current = 1;
-      if (typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function' && /^https?:\/\//i.test(targetUrl)) {
-        try {
-          const b64 = window.AndroidBridge.fetchImageBase64(targetUrl, ch?.sourceUrl || '');
-          if (b64 && b64.startsWith('data:image/')) {
-            setCurrentSrc(b64);
-            return;
-          }
-        } catch {}
+      if (/^https?:\/\//i.test(targetUrl)) {
+        const b64 = await fetchNativeImageFallbackAsync(targetUrl, ch?.sourceUrl || '');
+        if (b64) {
+          setCurrentSrc(b64);
+          return;
+        }
       }
       if (getApiBaseUrl() || (typeof window !== 'undefined' && window.AndroidBridge)) {
         setCurrentSrc(getProxyUrl(targetUrl));

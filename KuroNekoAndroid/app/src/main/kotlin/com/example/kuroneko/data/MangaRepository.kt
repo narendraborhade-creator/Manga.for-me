@@ -24,11 +24,14 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.SequenceInputStream
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -179,9 +182,11 @@ class MangaRepository(context: Context) {
     companion object {
         const val MODERN_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        const val MAX_OFFLINE_IMAGE_BYTES = 15 * 1024 * 1024
-        const val MAX_STREAM_IMAGE_BYTES = 25 * 1024 * 1024
-        const val MAX_TEXT_RESPONSE_BYTES = 8 * 1024 * 1024
+        const val MAX_OFFLINE_IMAGE_BYTES = 45 * 1024 * 1024
+        const val MAX_STREAM_IMAGE_BYTES = 60 * 1024 * 1024
+        const val MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024
+        private val safeSegmentRegex = Regex("^[a-zA-Z0-9._-]+$")
+        private val hex64Regex = Regex("^[a-f0-9]{64}$")
         private val ipv4LiteralRegex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
 
         @Volatile
@@ -236,7 +241,7 @@ class MangaRepository(context: Context) {
             return sharedHttpClient ?: synchronized(this) {
                 sharedHttpClient ?: OkHttpClient.Builder()
                     .cookieJar(webViewCookieJar)
-                    .cache(Cache(File(appCtx.cacheDir, "kuroneko_http_cache"), 50L * 1024L * 1024L))
+                    .cache(Cache(File(appCtx.cacheDir, "kuroneko_http_cache"), 350L * 1024L * 1024L))
                     .callTimeout(25, TimeUnit.SECONDS)
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(20, TimeUnit.SECONDS)
@@ -365,6 +370,44 @@ class MangaRepository(context: Context) {
                         "https://mangakatana.com/"
                     }
                 }
+            }
+        }
+
+        fun hashChapterKey(chapterKey: String): String {
+            val clean = chapterKey.trim()
+            if (clean.isBlank()) return ""
+            return try {
+                val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
+                digest.joinToString("") { "%02x".format(it) }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        fun isSafeOfflinePathSegment(segment: String, hex64: Boolean = false): Boolean {
+            if (segment.isBlank() || segment == "." || segment == ".." || segment.contains("..")) return false
+            return if (hex64) hex64Regex.matches(segment) else safeSegmentRegex.matches(segment)
+        }
+
+        fun mimeTypeFromExtension(fileName: String): String {
+            val lower = fileName.lowercase()
+            return when {
+                lower.endsWith(".png") -> "image/png"
+                lower.endsWith(".webp") -> "image/webp"
+                lower.endsWith(".gif") -> "image/gif"
+                lower.endsWith(".avif") -> "image/avif"
+                else -> "image/jpeg"
+            }
+        }
+
+        private fun extensionFromMime(mimeType: String): String {
+            val lower = mimeType.lowercase()
+            return when {
+                lower.contains("png") -> "png"
+                lower.contains("webp") -> "webp"
+                lower.contains("gif") -> "gif"
+                lower.contains("avif") -> "avif"
+                else -> "jpg"
             }
         }
 
@@ -2211,6 +2254,135 @@ class MangaRepository(context: Context) {
             maxBytes = MAX_OFFLINE_IMAGE_BYTES
         ) ?: return ""
         return "data:${payload.mimeType};base64,${Base64.encodeToString(payload.bytes, Base64.NO_WRAP)}"
+    }
+
+    private fun offlineRootDir(): File = File(appContext.filesDir, "kuroneko_offline")
+
+    fun saveOfflineImagePage(
+        chapterKey: String,
+        pageNumber: Int,
+        imageUrl: String,
+        refererHint: String = ""
+    ): String {
+        if (pageNumber <= 0) return ""
+        val hash = hashChapterKey(chapterKey)
+        if (!isSafeOfflinePathSegment(hash, hex64 = true)) return ""
+        val payload = fetchImageBytes(
+            rawUrl = imageUrl,
+            refererHint = refererHint,
+            maxBytes = MAX_OFFLINE_IMAGE_BYTES
+        ) ?: return ""
+
+        return try {
+            val root = offlineRootDir()
+            val chapterDir = File(root, hash)
+            val rootCanonical = root.canonicalPath + File.separator
+            if (!chapterDir.canonicalPath.startsWith(rootCanonical)) return ""
+            if (!chapterDir.exists()) chapterDir.mkdirs()
+
+            val pagePrefix = "page_${pageNumber.toString().padStart(4, '0')}."
+            chapterDir.listFiles()?.forEach { existing ->
+                if (existing.name.startsWith(pagePrefix)) {
+                    existing.delete()
+                }
+            }
+
+            val ext = extensionFromMime(payload.mimeType)
+            val targetFile = File(chapterDir, "$pagePrefix$ext")
+            val tempFile = File(chapterDir, "$pagePrefix$ext.tmp")
+            FileOutputStream(tempFile).use { out ->
+                out.write(payload.bytes)
+                out.fd.sync()
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                FileOutputStream(targetFile).use { out ->
+                    out.write(payload.bytes)
+                }
+                tempFile.delete()
+            }
+            "https://kuroneko.offline/$hash/${targetFile.name}"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun openOfflineImageStream(chapterHash: String, fileName: String): WebResourceResponse? {
+        if (!isSafeOfflinePathSegment(chapterHash, hex64 = true) ||
+            !isSafeOfflinePathSegment(fileName, hex64 = false)
+        ) {
+            return null
+        }
+        return try {
+            val root = offlineRootDir()
+            val targetFile = File(File(root, chapterHash), fileName)
+            val rootCanonical = root.canonicalPath + File.separator
+            if (!targetFile.canonicalPath.startsWith(rootCanonical) || !targetFile.isFile) {
+                return null
+            }
+            val mimeType = mimeTypeFromExtension(fileName)
+            val headers = HashMap<String, String>(5).apply {
+                put("Access-Control-Allow-Origin", "*")
+                put("Access-Control-Allow-Methods", "GET, OPTIONS")
+                put("Cache-Control", "public, max-age=31536000, immutable")
+                put("Content-Type", mimeType)
+                put("Content-Length", targetFile.length().toString())
+            }
+            WebResourceResponse(
+                mimeType,
+                null,
+                200,
+                "OK",
+                headers,
+                FileInputStream(targetFile)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deleteOfflineChapterFiles(chapterKey: String): Boolean {
+        val hash = hashChapterKey(chapterKey)
+        if (!isSafeOfflinePathSegment(hash, hex64 = true)) return false
+        return try {
+            val root = offlineRootDir()
+            val chapterDir = File(root, hash)
+            val rootCanonical = root.canonicalPath + File.separator
+            if (!chapterDir.canonicalPath.startsWith(rootCanonical)) return false
+            if (!chapterDir.exists()) return true
+            chapterDir.deleteRecursively()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getOfflineStorageStatsJson(): String {
+        return try {
+            val root = offlineRootDir()
+            var chapterDirs = 0
+            var totalFiles = 0
+            var totalBytes = 0L
+            if (root.exists() && root.isDirectory) {
+                root.listFiles()?.forEach { dir ->
+                    if (dir.isDirectory) {
+                        chapterDirs++
+                        dir.listFiles()?.forEach { f ->
+                            if (f.isFile && !f.name.endsWith(".tmp")) {
+                                totalFiles++
+                                totalBytes += f.length()
+                            }
+                        }
+                    }
+                }
+            }
+            JSONObject().apply {
+                put("chapterDirs", chapterDirs)
+                put("totalFiles", totalFiles)
+                put("totalBytes", totalBytes)
+                put("freeBytes", appContext.filesDir.usableSpace)
+            }.toString()
+        } catch (_: Exception) {
+            """{"chapterDirs":0,"totalFiles":0,"totalBytes":0,"freeBytes":0}"""
+        }
     }
 
     /**

@@ -1,6 +1,7 @@
 import React, { memo, useRef } from 'react';
 import { Bookmark, Star, BookOpen, Check } from 'lucide-react';
 import { getFallbackCover, cleanTitle, getReliableCoverUrl, fetchLiveCover, isMachineId, unwrapProxyUrl } from '../services/mangaApi';
+import { fetchNativeImageFallbackAsync } from '../services/downloadManager';
 
 function MangaCard({
   manga,
@@ -91,18 +92,19 @@ function MangaCard({
               return;
             }
 
-            // Step 1b: On Android APK, try native OkHttp bridge directly with proper Referer
-            if (!target.dataset.bridgeTried && typeof window !== 'undefined' && window.AndroidBridge && typeof window.AndroidBridge.fetchImageBase64 === 'function') {
+            // Step 1b: On Android APK, try non-blocking native OkHttp bridge directly with proper Referer
+            if (!target.dataset.bridgeTried && typeof window !== 'undefined' && window.AndroidBridge) {
               const candidateUrl = unwrapProxyUrl(manga.rawCoverUrl || manga.coverUrl);
               if (candidateUrl && /^https?:\/\//i.test(candidateUrl)) {
                 target.dataset.bridgeTried = 'true';
-                try {
-                  const dataUri = window.AndroidBridge.fetchImageBase64(candidateUrl, '');
-                  if (dataUri && dataUri.startsWith('data:image/')) {
-                    target.src = dataUri;
-                    return;
-                  }
-                } catch {}
+                fetchNativeImageFallbackAsync(candidateUrl, '')
+                  .then((dataUri) => {
+                    if (dataUri && target.isConnected) {
+                      target.src = dataUri;
+                    }
+                  })
+                  .catch(() => {});
+                return;
               }
             }
 

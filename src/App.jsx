@@ -530,16 +530,57 @@ export default function App() {
     }
   }, [refreshStorageData]);
 
-  // Mobile Device Back Button & Swipe-to-back Gesture Integration
-  const isSubView = readerState.active || Boolean(selectedMangaId) || isBackupOpen || activeTab !== 'manga';
+  // Mobile Device Back Button & Step-by-Step Navigation Integration
+  const isSubView = isCommandPaletteOpen || readerState.active || Boolean(selectedMangaId) || isBackupOpen || activeTab !== 'manga';
   const isSubViewRef = useRef(false);
+
+  const handleStepBack = useCallback(() => {
+    if (isCommandPaletteOpen) {
+      setIsCommandPaletteOpen(false);
+      return true;
+    }
+    if (isBackupOpen) {
+      setIsBackupOpen(false);
+      return true;
+    }
+    if (readerState.active) {
+      setReaderState((prev) => ({ ...prev, active: false }));
+      refreshStorageData();
+      return true;
+    }
+    if (selectedMangaId) {
+      setSelectedMangaId(null);
+      setSelectedMangaCover('');
+      setSelectedMangaPreview(null);
+      return true;
+    }
+    if (activeTab !== 'manga') {
+      setActiveTab('manga');
+      if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+      return true;
+    }
+    return false;
+  }, [isCommandPaletteOpen, isBackupOpen, readerState.active, selectedMangaId, activeTab, refreshStorageData]);
+
+  const handleStepBackRef = useRef(handleStepBack);
+  useEffect(() => {
+    handleStepBackRef.current = handleStepBack;
+  }, [handleStepBack]);
 
   useEffect(() => {
     isSubViewRef.current = isSubView;
   }, [isSubView]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined') return undefined;
+    window.__kuronekoStepBack = () => handleStepBackRef.current();
+    return () => {
+      if (window.__kuronekoStepBack) delete window.__kuronekoStepBack;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || window.AndroidBridge) return;
 
     if (!window.history.state || !window.history.state.appScreen) {
       window.history.replaceState({ appScreen: 'home' }, '');
@@ -560,15 +601,15 @@ export default function App() {
     if (typeof window === 'undefined') return;
 
     const handlePopState = () => {
-      // User pressed device hardware back button or used swipe-to-back gesture
+      // User pressed browser back button or used swipe-to-back gesture
       if (isSubViewRef.current) {
-        handleGoHome();
+        handleStepBackRef.current();
       }
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [handleGoHome]);
+  }, []);
 
   // Featured Spotlight Items for Hero Carousel (Manga & Webtoons exclusively)
   const spotlightItems = popularManga.slice(0, 5);

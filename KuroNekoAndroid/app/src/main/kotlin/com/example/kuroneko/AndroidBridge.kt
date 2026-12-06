@@ -38,6 +38,17 @@ class AndroidBridge(
     fun dispose() {
         bridgeScope.cancel()
     }
+
+    private fun postJsCallback(callbackName: String, requestId: String, payload: String) {
+        val eval = evaluateJs ?: return
+        val js = "window.$callbackName && window.$callbackName(${JSONObject.quote(requestId)}, ${JSONObject.quote(payload)});"
+        Handler(Looper.getMainLooper()).post {
+            try {
+                eval(js)
+            } catch (_: Exception) {
+            }
+        }
+    }
     @JavascriptInterface
     fun getChapterPages(mangaId: String, chapterId: String, chNum: String, title: String): String {
         return runBlocking(Dispatchers.IO) {
@@ -192,13 +203,7 @@ class AndroidBridge(
                     }.toString()
                 }
             }
-            val js = "window.__kuronekoResolveNet && window.__kuronekoResolveNet(${JSONObject.quote(reqId)}, ${JSONObject.quote(jsonPayload)});"
-            Handler(Looper.getMainLooper()).post {
-                try {
-                    eval(js)
-                } catch (_: Exception) {
-                }
-            }
+            postJsCallback("__kuronekoResolveNet", reqId, jsonPayload)
         }
     }
 
@@ -233,6 +238,67 @@ class AndroidBridge(
                 ""
             }
         }
+    }
+
+    @JavascriptInterface
+    fun fetchImageBase64Async(requestId: String?, imageUrl: String?, referer: String?) {
+        val reqId = requestId?.trim().orEmpty()
+        if (reqId.isBlank()) return
+        val targetUrl = imageUrl?.trim().orEmpty()
+        if (evaluateJs == null) return
+        bridgeScope.launch {
+            val payload = if (targetUrl.isBlank()) {
+                ""
+            } else {
+                try {
+                    withTimeoutOrNull(18_000L) {
+                        repository.fetchImageDataUri(targetUrl, referer.orEmpty())
+                    }.orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            postJsCallback("__kuronekoResolveImg", reqId, payload)
+        }
+    }
+
+    @JavascriptInterface
+    fun saveOfflinePageAsync(
+        requestId: String?,
+        chapterKey: String?,
+        pageNumber: Int,
+        imageUrl: String?,
+        referer: String?
+    ) {
+        val reqId = requestId?.trim().orEmpty()
+        if (reqId.isBlank()) return
+        val key = chapterKey?.trim().orEmpty()
+        val targetUrl = imageUrl?.trim().orEmpty()
+        if (evaluateJs == null) return
+        bridgeScope.launch {
+            val payload = if (key.isBlank() || targetUrl.isBlank() || pageNumber <= 0) {
+                ""
+            } else {
+                try {
+                    withTimeoutOrNull(45_000L) {
+                        repository.saveOfflineImagePage(key, pageNumber, targetUrl, referer.orEmpty())
+                    }.orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            postJsCallback("__kuronekoResolveOffline", reqId, payload)
+        }
+    }
+
+    @JavascriptInterface
+    fun deleteOfflineChapter(chapterKey: String?): Boolean {
+        return repository.deleteOfflineChapterFiles(chapterKey.orEmpty())
+    }
+
+    @JavascriptInterface
+    fun getOfflineStorageStats(): String {
+        return repository.getOfflineStorageStatsJson()
     }
 
     @JavascriptInterface
