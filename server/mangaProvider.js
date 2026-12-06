@@ -1610,7 +1610,7 @@ async function getManga18fxChapterPagesServer(rawChapterId, rawMangaId = '', chN
       const rawUrl = extractBestImgUrlFromTag(m[0], targetUrl);
       if (!rawUrl) continue;
       const lower = rawUrl.toLowerCase();
-      if (lower.includes('logo') || lower.includes('favicon') || lower.includes('avatar') || lower.includes('banner') || lower.includes('spinner') || lower.includes('1x1')) continue;
+      if (lower.includes('logo') || lower.includes('favicon') || lower.includes('avatar') || lower.includes('banner') || lower.includes('spinner') || lower.includes('1x1') || /\/images\/user-/.test(lower)) continue;
       const looksLikePage = containerMatch || lower.includes('/online/') || lower.includes('/webtoon/') || lower.includes('/wp-manga/') || /\.(jpg|jpeg|png|webp|avif)/i.test(lower);
       if (!looksLikePage || seen.has(rawUrl)) continue;
       seen.add(rawUrl);
@@ -2591,36 +2591,79 @@ export async function getChapterPages(rawChapterId, rawMangaId = '', rawChapterN
         const code = 10000000 + Math.floor(nCh * 1000);
         chapterId = `467-${code}/demon-slayer-kimetsu-no-yaiba-chapter-${requestedCh}`;
       }
-    } else if (title || mId) {
+    } else if (title || mId || !isNaN(parseInt(aniId, 10))) {
       let isAdultAniCh = false;
+      const candidateTitles = [];
+      if (title && !isMachineId(cleanTitle(title))) candidateTitles.push(cleanTitle(title));
       const numericAni = parseInt(aniId, 10);
       if (!isNaN(numericAni)) {
         try {
           const chkRes = await fetchWithTimeout('https://graphql.anilist.co', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: `query ($id: Int) { Media(id: $id, type: MANGA) { isAdult } }`, variables: { id: numericAni } })
+            body: JSON.stringify({
+              query: `query ($id: Int) { Media(id: $id, type: MANGA) { isAdult title { english romaji userPreferred } synonyms } }`,
+              variables: { id: numericAni }
+            })
           }, 5000);
           if (chkRes.ok) {
             const chkJson = await chkRes.json();
-            isAdultAniCh = Boolean(chkJson?.data?.Media?.isAdult);
+            const media = chkJson?.data?.Media;
+            isAdultAniCh = Boolean(media?.isAdult);
+            [media?.title?.english, media?.title?.romaji, media?.title?.userPreferred, ...(media?.synonyms || []).slice(0, 2)]
+              .filter(Boolean)
+              .map(t => cleanTitle(t))
+              .filter(t => t && !isMachineId(t))
+              .forEach(t => { if (!candidateTitles.includes(t)) candidateTitles.push(t); });
           }
         } catch {}
       }
 
-      const searchTarget = title || mId.replace(/^anilist:/, '').replace(/[-_:]/g, ' ');
-      const cleanedTarget = cleanTitle(searchTarget);
+      const fallbackTarget = cleanTitle(title || mId.replace(/^anilist:/, '').replace(/[-_:]/g, ' '));
+      if (fallbackTarget && !isMachineId(fallbackTarget) && !candidateTitles.includes(fallbackTarget)) {
+        candidateTitles.push(fallbackTarget);
+      }
+      const cleanedTarget = candidateTitles[0] || '';
       if (cleanedTarget && !isMachineId(cleanedTarget)) {
         if (isAdultAniCh) {
+          const nsfwSources = ['manhwa18net', 'manhwa18', 'manga18fx', 'manhwa18cc', 'mangadex_nsfw', 'toonily', 'hentairead'];
+          const cleanReqCh = String(requestedCh || '1').replace(/[^0-9.]/g, '') || '1';
+          const reqChNum = parseFloat(cleanReqCh);
+          const adultMetaCandidates = candidateTitles.slice(0, 3).map(t => ({ title: t, englishTitle: t }));
           try {
-            const m18Res = await fetchNsfwSourceListingsDetailedServer('manga18fx', 'search', cleanedTarget).catch(() => ({ items: [] }));
-            const m18Exact = (m18Res.items || []).find(m => isAuthenticSeriesMatch(cleanedTarget, m));
-            if (m18Exact && m18Exact.id) {
-              const m18Det = await getManga18fxDetailsServer(m18Exact.id);
-              const targetCh = m18Det?.chapters?.find(c => String(c.chapter) === String(requestedCh) || parseFloat(c.chapter) === parseFloat(requestedCh));
-              if (targetCh) {
-                const res = await getManga18fxChapterPagesServer(targetCh.id, m18Det.id, requestedCh);
-                if (res && res.pages?.length > 0) return res;
+            const primaryQuery = candidateTitles[0];
+            const searchSettled = await Promise.allSettled(
+              nsfwSources.map(srcId => fetchNsfwSourceListingsDetailedServer(srcId, 'search', primaryQuery))
+            );
+            const matchedEntries = [];
+            for (const pr of searchSettled) {
+              if (pr.status !== 'fulfilled') continue;
+              const match = (pr.value?.items || []).find(m =>
+                adultMetaCandidates.some(meta => isAuthenticSeriesMatch(meta, m))
+              );
+              if (match?.id) matchedEntries.push(match);
+            }
+            for (const entry of matchedEntries) {
+              let det = null;
+              if (entry.id.startsWith('md:')) det = await getMangaDexDetails(entry.id, false).catch(() => null);
+              else if (entry.id.startsWith('toonily:')) det = await getToonilyDetails(entry.id, false).catch(() => null);
+              else if (entry.id.startsWith('ext:')) det = await getGenericExtDetailsServer(entry.id).catch(() => null);
+              else det = await getManga18fxDetailsServer(entry.id).catch(() => null);
+
+              const targetCh = det?.chapters?.find(c => {
+                const cClean = String(c.chapter || '').replace(/[^0-9.]/g, '');
+                return cClean === cleanReqCh || (!Number.isNaN(reqChNum) && parseFloat(cClean) === reqChNum);
+              });
+              if (!targetCh) continue;
+
+              let pageRes = null;
+              if (targetCh.id.startsWith('md_ch:') || entry.id.startsWith('md:')) pageRes = await getMangaDexChapterPages(targetCh.id).catch(() => null);
+              else if (targetCh.id.startsWith('toonily_ch:') || entry.id.startsWith('toonily:')) pageRes = await getToonilyChapterPages(targetCh.id, det.id, cleanReqCh).catch(() => null);
+              else if (targetCh.id.startsWith('ext_ch:')) pageRes = await getGenericExtChapterPagesServer(targetCh.id).catch(() => null);
+              else pageRes = await getManga18fxChapterPagesServer(targetCh.id, det.id, cleanReqCh).catch(() => null);
+
+              if (pageRes && Array.isArray(pageRes.pages) && pageRes.pages.length > 0) {
+                return pageRes;
               }
             }
           } catch {}
@@ -2628,7 +2671,8 @@ export async function getChapterPages(rawChapterId, rawMangaId = '', rawChapterN
             chapterId,
             totalPages: 0,
             pages: [],
-            warning: 'Could not find a verified 18+ source match for this adult chapter. Choose another 18+ source manually.',
+            isNsfw: true,
+            warning: 'Could not find this chapter in the accessible 18+ sources for this title. Try selecting another 18+ source from Extensions.',
           };
         }
         try {

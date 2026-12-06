@@ -16,6 +16,7 @@ import {
   resolveImageRefererForUrl,
 } from '../server/ssrfGuard.js';
 import { computeSearchRelevance } from '../server/mangaProvider.js';
+import { resolveBackendApiUrl } from '../src/services/mangaApi.js';
 import {
   extractGenericChapterLinksFromHtml,
   extractGenericReaderImagesFromHtml,
@@ -203,4 +204,13 @@ test('getOfflineStorageStats returns numeric defaults safely in headless environ
   assert.equal(typeof stats.pages, 'number');
   assert.equal(typeof stats.nativeBytes, 'number');
   assert.equal(typeof stats.freeBytes, 'number');
+});
+
+test('resolveBackendApiUrl prefixes /api/ paths only when baseUrl is provided', () => {
+  assert.equal(
+    resolveBackendApiUrl('/api/image-proxy?url=https%3A%2F%2Fexample.com%2Fa.jpg', 'https://manga-for-me.vercel.app'),
+    'https://manga-for-me.vercel.app/api/image-proxy?url=https%3A%2F%2Fexample.com%2Fa.jpg'
+  );
+  assert.equal(resolveBackendApiUrl('/api/manga/popular', ''), '/api/manga/popular');
+  assert.equal(resolveBackendApiUrl('https://cdn.example.com/a.jpg', 'https://manga-for-me.vercel.app'), 'https://cdn.example.com/a.jpg');
 });

@@ -1332,10 +1332,12 @@ export function getReliableCoverUrl(title, currentUrl, options = {}) {
       !safeUnwrapped.startsWith('data:image/svg+xml') &&
       !isKnownBrokenUrl(safeUnwrapped)
     ) {
-      validCurrent = currentUrl.startsWith('/api/image-proxy?') ? currentUrl : safeUnwrapped;
+      validCurrent = currentUrl.startsWith('/api/image-proxy?')
+        ? resolveBackendApiUrl(currentUrl)
+        : safeUnwrapped;
       const hasExternalNsfwHost = /nhentai|manga18|hiperdex|toonily|tnlycdn|pornwa|manhwa18|hentaifox|nhentaimg|supercdn\.site|ehgt\.org|hath\.network|hentai|imhentai|asmhentai|bato|wp-content/i.test(safeUnwrapped);
       if (isNsfw || hasExternalNsfwHost) {
-        if (typeof window !== 'undefined' && (window.location.hostname.includes('github.io') || !getApiBaseUrl())) {
+        if (typeof window !== 'undefined' && !getApiBaseUrl() && (window.location.hostname.includes('github.io') || window.location.protocol === 'file:')) {
           return safeUnwrapped;
         }
         return validCurrent;
@@ -1363,10 +1365,10 @@ export function getReliableCoverUrl(title, currentUrl, options = {}) {
       return unwrapped;
     }
 
-    if (typeof window !== 'undefined' && (window.location.hostname.includes('github.io') || !getApiBaseUrl())) {
+    if (typeof window !== 'undefined' && !getApiBaseUrl() && (window.location.hostname.includes('github.io') || window.location.protocol === 'file:')) {
       return unwrapped;
     }
-    return validCurrent;
+    return resolveBackendApiUrl(validCurrent);
   }
 
   return getFallbackCover(title);
@@ -1390,14 +1392,28 @@ function setClientCached(key, data) {
   clientCache.set(key, { data, time: Date.now() });
 }
 
+const DEFAULT_PUBLIC_BACKEND_URL = 'https://manga-for-me.vercel.app';
+
 export function getApiBaseUrl() {
   if (typeof window !== 'undefined') {
     const custom = localStorage.getItem('kuroneko_backend_url');
     if (custom && custom.trim()) {
       return custom.trim().replace(/\/$/, '');
     }
+    const host = (window.location?.hostname || '').toLowerCase();
+    if (host.endsWith('.github.io')) {
+      return DEFAULT_PUBLIC_BACKEND_URL;
+    }
   }
   return '';
+}
+
+export function resolveBackendApiUrl(url, baseUrl = getApiBaseUrl()) {
+  if (!url || typeof url !== 'string') return url;
+  if (baseUrl && url.startsWith('/api/')) {
+    return `${baseUrl}${url}`;
+  }
+  return url;
 }
 
 export function canUseBackendApi() {
@@ -2522,9 +2538,12 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
       }
 
       if (data.coverUrl) {
-        data.coverUrl = getReliableCoverUrl(data.title, data.coverUrl, {
-          isNsfw: Boolean(data.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW'),
-        });
+        data.coverUrl = resolveBackendApiUrl(
+          getReliableCoverUrl(data.title, data.coverUrl, {
+            isNsfw: Boolean(data.isNsfw || data.contentWarning === 'CONTENT_WARNING_NSFW'),
+          }),
+          baseUrl
+        );
       }
       if (!data.author || !data.author.trim() || data.author.toLowerCase() === 'author') {
         data.author = 'Top Artist';
@@ -4695,10 +4714,11 @@ function formatMangaItem(item) {
   const reliableCover = getReliableCoverUrl(safeTitle, item.coverUrl, { isNsfw: itemIsNsfw });
   const baseUrl = getApiBaseUrl();
 
-  const proxiedCover = reliableCover
-    ? (needsImageProxy(reliableCover) 
-        ? (baseUrl ? `${baseUrl}/api/image-proxy?url=${encodeURIComponent(reliableCover)}` : reliableCover)
-        : reliableCover)
+  const resolvedCover = resolveBackendApiUrl(reliableCover, baseUrl);
+  const proxiedCover = resolvedCover
+    ? (needsImageProxy(resolvedCover)
+        ? (baseUrl ? `${baseUrl}/api/image-proxy?url=${encodeURIComponent(resolvedCover)}` : resolvedCover)
+        : resolvedCover)
     : getFallbackCover(safeTitle, item.author);
 
   const rawUnwrapped = unwrapProxyUrl(item.rawCoverUrl || item.coverUrl);

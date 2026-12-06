@@ -6,6 +6,7 @@
 import { 
   getApiBaseUrl, 
   canUseBackendApi,
+  resolveBackendApiUrl,
   fetchClientHtml, 
   fetchClientPage,
   cleanTitle, 
@@ -45,6 +46,11 @@ function withSourceError(items, errorMeta = null) {
 async function fetchBackendSourceCatalog(sourceId, mode, q, homeParam = '', timeoutMs = 5500) {
   if (!canUseBackendApi()) return null;
   const baseUrl = getApiBaseUrl();
+  const normalizeItems = (list) => (Array.isArray(list) ? list : []).map((item) => (
+    item && typeof item === 'object' && item.coverUrl
+      ? { ...item, coverUrl: resolveBackendApiUrl(item.coverUrl, baseUrl) }
+      : item
+  ));
   const url = baseUrl
     ? `${baseUrl}/api/extensions/source?id=${encodeURIComponent(sourceId)}&type=${mode}${q ? `&q=${encodeURIComponent(q)}` : ''}${homeParam}&detailed=1`
     : `/api/extensions/source?id=${encodeURIComponent(sourceId)}&type=${mode}${q ? `&q=${encodeURIComponent(q)}` : ''}${homeParam}&detailed=1`;
@@ -52,11 +58,11 @@ async function fetchBackendSourceCatalog(sourceId, mode, q, homeParam = '', time
   if (!res.ok) return null;
   const payload = await res.json();
   if (Array.isArray(payload)) {
-    return { items: payload, cloudflareBlocked: false, error: null, sourceUrl: '' };
+    return { items: normalizeItems(payload), cloudflareBlocked: false, error: null, sourceUrl: '' };
   }
   if (payload && typeof payload === 'object') {
     return {
-      items: Array.isArray(payload.items) ? payload.items : [],
+      items: normalizeItems(payload.items),
       cloudflareBlocked: Boolean(payload.cloudflareBlocked),
       error: payload.error || null,
       sourceUrl: payload.sourceUrl || '',
@@ -545,11 +551,12 @@ export async function fetchRepositoryIndex(repo) {
   const validRepoUrl = sanitizeSafeUrl(repo.url, { allowHttp: true });
   const validFallbackUrl = sanitizeSafeUrl(repo.fallbackUrl, { allowHttp: true });
 
+  const baseUrl = getApiBaseUrl();
   // Try endpoints in order: direct repo.url, fallbackUrl, or backend proxy
   const endpoints = [
     validRepoUrl,
     validFallbackUrl,
-    validRepoUrl ? `/api/extensions/repo?url=${encodeURIComponent(validRepoUrl)}` : null
+    validRepoUrl ? resolveBackendApiUrl(`/api/extensions/repo?url=${encodeURIComponent(validRepoUrl)}`, baseUrl) : null
   ].filter(Boolean);
 
   let lastError = null;
