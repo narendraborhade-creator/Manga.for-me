@@ -17,6 +17,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/extensions/:action",
+      "destination": "/api/extensions?action=:action"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },
