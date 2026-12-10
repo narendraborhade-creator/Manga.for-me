@@ -1422,6 +1422,23 @@ export function canUseBackendApi() {
   return window.location?.protocol !== 'file:';
 }
 
+export function isHybridApkContext() {
+  if (typeof window === 'undefined') return false;
+  return window.location?.protocol === 'file:' || Boolean(window.AndroidBridge);
+}
+
+export function getHybridFallbackBaseUrl() {
+  return getApiBaseUrl() || DEFAULT_PUBLIC_BACKEND_URL;
+}
+
+export function resolveApiTargetBase(allowHybrid = false) {
+  const direct = getApiBaseUrl();
+  if (direct) return direct;
+  if (canUseBackendApi()) return '';
+  if (allowHybrid && isHybridApkContext()) return DEFAULT_PUBLIC_BACKEND_URL;
+  return null;
+}
+
 export function setApiBaseUrl(url) {
   if (typeof window !== 'undefined') {
     if (url && url.trim()) {
@@ -1435,21 +1452,31 @@ export function setApiBaseUrl(url) {
 /**
  * Fetch Popular / Trending Manga
  */
-export async function fetchPopularManga() {
-  const cached = getClientCached('popular_manga');
-  if (cached) return cached;
+export async function fetchPopularManga(forceRefresh = false) {
+  if (forceRefresh) {
+    clientCache.delete('popular_manga');
+  } else {
+    const cached = getClientCached('popular_manga');
+    if (cached) return cached;
+  }
 
-  const baseUrl = getApiBaseUrl();
-  if (!canUseBackendApi()) {
+  const baseUrl = resolveApiTargetBase(true);
+  if (baseUrl === null) {
     return FALLBACK_MANGA_CATALOG.map(formatMangaItem);
   }
   try {
     const url = baseUrl ? `${baseUrl}/api/manga/popular` : '/api/manga/popular';
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(6500) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (Array.isArray(data) && data.length > 0) {
-      const formatted = data.map(formatMangaItem);
+      const formatted = data.map((item) => {
+        const formattedItem = formatMangaItem(item);
+        if (baseUrl && formattedItem.coverUrl) {
+          formattedItem.coverUrl = resolveBackendApiUrl(formattedItem.coverUrl, baseUrl);
+        }
+        return formattedItem;
+      });
       setClientCached('popular_manga', formatted);
       return formatted;
     }
@@ -1483,13 +1510,28 @@ export async function searchAniList(query) {
         }
       }
     }`;
-    const res = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ query: q, variables: { search: query.trim() } })
-    });
-    if (!res.ok) return [];
-    const json = await res.json();
+    let json = null;
+    if (typeof window !== 'undefined' && (window.AndroidBridge?.fetchNetworkAsync || window.AndroidBridge?.fetchNetwork)) {
+      const page = await fetchClientPage('https://graphql.anilist.co', {
+        method: 'POST',
+        contentType: 'application/json',
+        body: JSON.stringify({ query: q, variables: { search: query.trim() } }),
+        timeoutMs: 6500,
+      });
+      if (page.ok && page.text?.trim().startsWith('{')) {
+        json = JSON.parse(page.text);
+      }
+    } else {
+      const res = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query: q, variables: { search: query.trim() } }),
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!res.ok) return [];
+      json = await res.json();
+    }
+    if (!json) return [];
     const media = json?.data?.Page?.media || [];
     return media.map((m) => {
       const t = m.title?.english || m.title?.romaji || m.title?.userPreferred || 'Manga';
@@ -1650,21 +1692,30 @@ export async function fetchAniListDetails(id) {
 export async function searchManga(query = '') {
   if (!query || !query.trim()) return fetchPopularManga();
 
-  const cacheKey = `search_${query.trim().toLowerCase()}`;
+  const cleanQ = query.trim();
+  const cacheKey = `search_${cleanQ.toLowerCase()}`;
   const cached = getClientCached(cacheKey);
-  if (cached) return cached;
+  if (cached && cached.length > 0) return cached;
 
-  const baseUrl = getApiBaseUrl();
-  if (canUseBackendApi()) {
+  const directBaseUrl = getApiBaseUrl();
+  const canBackend = canUseBackendApi();
+
+  if (canBackend) {
     try {
-      const url = baseUrl
-        ? `${baseUrl}/api/manga/search?q=${encodeURIComponent(query.trim())}`
-        : `/api/manga/search?q=${encodeURIComponent(query.trim())}`;
-      const res = await fetch(url);
+      const url = directBaseUrl
+        ? `${directBaseUrl}/api/manga/search?q=${encodeURIComponent(cleanQ)}`
+        : `/api/manga/search?q=${encodeURIComponent(cleanQ)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
-        const formatted = data.map(formatMangaItem);
+        const formatted = data.map((item) => {
+          const formattedItem = formatMangaItem(item);
+          if (directBaseUrl && formattedItem.coverUrl) {
+            formattedItem.coverUrl = resolveBackendApiUrl(formattedItem.coverUrl, directBaseUrl);
+          }
+          return formattedItem;
+        });
         setClientCached(cacheKey, formatted);
         return formatted;
       }
@@ -1673,30 +1724,64 @@ export async function searchManga(query = '') {
     }
   }
 
-  // Client-side fallback filter
-  const q = query.toLowerCase().trim();
-  const matched = FALLBACK_MANGA_CATALOG.filter(
+  // Hybrid APK / static search: merge live Vercel backend results, catalog matches, and AniList GraphQL
+  const qLower = cleanQ.toLowerCase();
+  const catalogMatches = FALLBACK_MANGA_CATALOG.filter(
     (m) =>
-      (m.title && String(m.title).toLowerCase().includes(q)) ||
-      (m.englishTitle && String(m.englishTitle).toLowerCase().includes(q)) ||
-      (m.aliases && Array.isArray(m.aliases) && m.aliases.some((a) => a && String(a).toLowerCase().includes(q)))
+      (m.title && String(m.title).toLowerCase().includes(qLower)) ||
+      (m.englishTitle && String(m.englishTitle).toLowerCase().includes(qLower)) ||
+      (m.aliases && Array.isArray(m.aliases) && m.aliases.some((a) => a && String(a).toLowerCase().includes(qLower)))
   ).map(formatMangaItem);
 
-  try {
-    const liveResults = await searchAniList(query);
-    if (liveResults && liveResults.length > 0) {
-      const seen = new Set(matched.map((m) => m.title.toLowerCase()));
-      for (const item of liveResults) {
-        if (!seen.has(item.title.toLowerCase())) {
-          seen.add(item.title.toLowerCase());
-          matched.push(item);
+  const hybridBase = !canBackend ? resolveApiTargetBase(true) : null;
+  const fetchHybridSearch = async () => {
+    if (!hybridBase) return [];
+    try {
+      const url = `${hybridBase}/api/manga/search?q=${encodeURIComponent(cleanQ)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(6500) });
+      if (!res.ok) return [];
+      const data = await res.json();
+      if (!Array.isArray(data)) return [];
+      return data.map((item) => {
+        const formatted = formatMangaItem(item);
+        if (formatted.coverUrl) {
+          formatted.coverUrl = resolveBackendApiUrl(formatted.coverUrl, hybridBase);
         }
-      }
+        return formatted;
+      });
+    } catch {
+      return [];
     }
-  } catch {}
+  };
 
-  setClientCached(cacheKey, matched);
-  return matched;
+  const [hybridSettled, anilistSettled] = await Promise.allSettled([
+    fetchHybridSearch(),
+    searchAniList(cleanQ),
+  ]);
+
+  const hybridResults = hybridSettled.status === 'fulfilled' && Array.isArray(hybridSettled.value) ? hybridSettled.value : [];
+  const anilistResults = anilistSettled.status === 'fulfilled' && Array.isArray(anilistSettled.value) ? anilistSettled.value : [];
+
+  const merged = [];
+  const seen = new Set();
+  const appendUnique = (items) => {
+    for (const item of items) {
+      const key = String(item?.title || '').toLowerCase().replace(/[^a-z0-9]/g, '') || String(item?.id || '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  };
+
+  // Prioritize playable live/native sources ahead of AniList synthetic entries
+  appendUnique(hybridResults);
+  appendUnique(catalogMatches);
+  appendUnique(anilistResults);
+
+  if (merged.length > 0) {
+    setClientCached(cacheKey, merged);
+  }
+  return merged;
 }
 
 /**
@@ -2246,7 +2331,9 @@ export async function fetchGenericExtensionDetails(mangaId) {
  */
 export async function fetchMangaDetails(mangaId, refresh = false) {
   const cacheKey = `details_${mangaId}`;
-  if (!refresh) {
+  if (refresh) {
+    clientCache.delete(cacheKey);
+  } else {
     const cached = getClientCached(cacheKey);
     if (cached) return cached;
   }
@@ -2257,16 +2344,17 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
       setClientCached(cacheKey, extDetails);
       return extDetails;
     }
-    if (canUseBackendApi()) {
+    const extBase = resolveApiTargetBase(true);
+    if (extBase !== null) {
       try {
-        const apiBase = getApiBaseUrl();
-        const url = apiBase
-          ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
+        const url = extBase
+          ? `${extBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
           : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
         if (res.ok) {
           const srv = await res.json();
           if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+            if (extBase && srv.coverUrl) srv.coverUrl = resolveBackendApiUrl(srv.coverUrl, extBase);
             setClientCached(cacheKey, srv);
             return srv;
           }
@@ -2298,8 +2386,8 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
     let clientItem = null;
 
     const tryServerToonily = async () => {
-      if (!canUseBackendApi()) return null;
-      const apiBase = getApiBaseUrl();
+      const apiBase = resolveApiTargetBase(true);
+      if (apiBase === null) return null;
       const endpoints = apiBase
         ? [`${apiBase}/api/toonily?action=details&id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`, `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`]
         : [
@@ -2397,16 +2485,17 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
         }
       } catch {}
     }
-    if (canUseBackendApi()) {
+    const m18ApiBase = resolveApiTargetBase(true);
+    if (m18ApiBase !== null) {
       try {
-        const apiBase = getApiBaseUrl();
-        const url = apiBase
-          ? `${apiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
+        const url = m18ApiBase
+          ? `${m18ApiBase}/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`
           : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refresh ? '&refresh=true' : ''}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
         if (res.ok) {
           const srv = await res.json();
           if (srv && Array.isArray(srv.chapters) && srv.chapters.length > 0) {
+            if (m18ApiBase && srv.coverUrl) srv.coverUrl = resolveBackendApiUrl(srv.coverUrl, m18ApiBase);
             setClientCached(cacheKey, srv);
             return srv;
           }
@@ -2481,19 +2570,20 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
     }
   }
 
-  const baseUrl = getApiBaseUrl();
+  const baseUrl = resolveApiTargetBase(true) ?? '';
 
   // Always query live backend first for the latest chapters; fallback catalog is reserved strictly for network failure
 
   try {
-    if (!canUseBackendApi()) {
+    const canHybridDetails = resolveApiTargetBase(true) !== null;
+    if (!canHybridDetails) {
       throw new Error('Local file origin without backend URL');
     }
     const refreshQuery = refresh ? '&refresh=true' : '';
-    const url = baseUrl 
+    const url = baseUrl
       ? `${baseUrl}/api/manga/details?id=${encodeURIComponent(mangaId)}${refreshQuery}`
       : `/api/manga/details?id=${encodeURIComponent(mangaId)}${refreshQuery}`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (data) {
@@ -2585,9 +2675,8 @@ export async function fetchMangaDetails(mangaId, refresh = false) {
       if (katSlug) {
         try {
           const targetUrl = `https://mangakatana.com/manga/${katSlug}`;
-          const res = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`, { signal: AbortSignal.timeout(4000) });
-          if (res.ok) {
-            const html = await res.text();
+          const html = await fetchClientHtml(targetUrl, 5000);
+          if (html) {
             const regex = /<div class="chapter"[^>]*>\s*<a href="https:\/\/mangakatana\.com\/manga\/[^/]+\/([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
             const matches = [...html.matchAll(regex)];
             if (matches.length > 0) {
@@ -3672,6 +3761,36 @@ async function fetchGenericExtensionChapterPages(chapterId, baseUrl = '') {
   return null;
 }
 
+async function fetchBackendChapterPages(apiBase, chapterId, mangaId, chapterNumber, mangaTitle, timeoutMs = 9000) {
+  if (apiBase === null || apiBase === undefined) return null;
+  try {
+    const qParams = new URLSearchParams({
+      chapterId: chapterId || '',
+      mangaId: mangaId || '',
+      ch: chapterNumber ?? '',
+      title: mangaTitle || '',
+    });
+    const url = apiBase
+      ? `${apiBase}/api/manga/read?${qParams.toString()}`
+      : `/api/manga/read?${qParams.toString()}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && Array.isArray(data.pages) && data.pages.length > 0) {
+      if (apiBase) {
+        data.pages = data.pages.map((p) => ({
+          ...p,
+          url: p.url && p.url.startsWith('/api/') ? `${apiBase}${p.url}` : p.url,
+        }));
+      }
+      return data;
+    }
+  } catch (err) {
+    console.warn('fetchBackendChapterPages warning:', err?.message || err);
+  }
+  return null;
+}
+
 /**
  * Fetch All Real Pages for a Chapter
  */
@@ -3706,10 +3825,11 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     }
 
     const tryServerRead = async () => {
-      if (!canUseBackendApi()) return null;
+      const toonilyBase = resolveApiTargetBase(true);
+      if (toonilyBase === null) return null;
       const qRead = `chapterId=${encodeURIComponent(chapterId || '')}&mangaId=${encodeURIComponent(mangaId || '')}&ch=${encodeURIComponent(chapterNumber || '')}`;
-      const endpoints = baseUrl
-        ? [`${baseUrl}/api/toonily?action=read&${qRead}`, `${baseUrl}/api/manga/read?${qRead}`]
+      const endpoints = toonilyBase
+        ? [`${toonilyBase}/api/toonily?action=read&${qRead}`, `${toonilyBase}/api/manga/read?${qRead}`]
         : [
             `/api/toonily?action=read&${qRead}`,
             `/.netlify/functions/toonily?action=read&${qRead}`,
@@ -3721,8 +3841,8 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
           if (!res.ok) continue;
           const data = await res.json();
           if (data && Array.isArray(data.pages) && data.pages.length > 0) {
-            if (baseUrl) {
-              data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url }));
+            if (toonilyBase) {
+              data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${toonilyBase}${p.url}` : p.url }));
             }
             return data;
           }
@@ -3763,22 +3883,10 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     if (extPages && Array.isArray(extPages.pages) && extPages.pages.length > 0) {
       return extPages;
     }
-    if (canUseBackendApi()) {
-      try {
-        const apiUrl = baseUrl
-          ? `${baseUrl}/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`
-          : `/api/manga/read?chapterId=${encodeURIComponent(chapterId)}&mangaId=${encodeURIComponent(mangaId || '')}`;
-        const res = await fetch(apiUrl, { signal: AbortSignal.timeout(7000) });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && Array.isArray(data.pages) && data.pages.length > 0) {
-            if (baseUrl) {
-              data.pages = data.pages.map(p => ({ ...p, url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url }));
-            }
-            return data;
-          }
-        }
-      } catch {}
+    const extReadBase = resolveApiTargetBase(true);
+    if (extReadBase !== null) {
+      const srvExt = await fetchBackendChapterPages(extReadBase, chapterId, mangaId, chapterNumber, mangaTitle, 8000);
+      if (srvExt) return srvExt;
     }
     return {
       chapterId,
@@ -3806,37 +3914,11 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
   }
 
   if (canUseBackendApi()) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000); // 20s timeout
-
-    try {
-      const qParams = new URLSearchParams({
-        chapterId: chapterId || '',
-        mangaId: mangaId || '',
-        ch: chapterNumber || '',
-        title: mangaTitle || '',
-      });
-      const url = baseUrl
-        ? `${baseUrl}/api/manga/read?${qParams.toString()}`
-        : `/api/manga/read?${qParams.toString()}`;
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.pages) && data.pages.length > 0) {
-          if (baseUrl) {
-            data.pages = data.pages.map((p) => ({
-              ...p,
-              url: p.url && p.url.startsWith('/api/') ? `${baseUrl}${p.url}` : p.url,
-            }));
-          }
-          return data;
-        }
-      }
-    } catch (err) {
-      clearTimeout(timer);
-      console.warn('fetchChapterPages API warning, attempting client-side resolution:', err.message);
-    }
+    const srvData = await fetchBackendChapterPages(baseUrl, chapterId, mangaId, chapterNumber, mangaTitle, 20000);
+    if (srvData) return srvData;
+  } else if (/^(?:asura|flame|thunder|mk|vortex|webtoon)(?:_ch)?:/i.test(String(chapterId || mangaId || ''))) {
+    const hybridFastData = await fetchBackendChapterPages(resolveApiTargetBase(true), chapterId, mangaId, chapterNumber, mangaTitle, 9000);
+    if (hybridFastData) return hybridFastData;
   }
 
   // Client-side direct resolution on static hosting
@@ -4214,6 +4296,11 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
         console.warn('Direct Manga18fx chapter resolution error:', err);
       }
     }
+    const hybridBase = !canUseBackendApi() ? resolveApiTargetBase(true) : null;
+    if (hybridBase) {
+      const hybridPages = await fetchBackendChapterPages(hybridBase, chapterId, mangaId, chapterNumber, mangaTitle, 9000);
+      if (hybridPages) return hybridPages;
+    }
     return {
       chapterId,
       totalPages: 0,
@@ -4375,6 +4462,11 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
             }
           }
         } catch {}
+      }
+      const hybridAdultBase = !canUseBackendApi() ? resolveApiTargetBase(true) : null;
+      if (hybridAdultBase) {
+        const hybridAdult = await fetchBackendChapterPages(hybridAdultBase, chapterId, mangaId, chapterNumber, mangaTitle, 9000);
+        if (hybridAdult) return hybridAdult;
       }
       return {
         chapterId,
@@ -4543,6 +4635,12 @@ export async function fetchChapterPages(chapterId, mangaId = null, chapterNumber
     }
   } catch (err) {
     console.warn('Dynamic multi-source search fallback error:', err);
+  }
+
+  const hybridReadBase = !canUseBackendApi() ? resolveApiTargetBase(true) : null;
+  if (hybridReadBase) {
+    const hybridData = await fetchBackendChapterPages(hybridReadBase, chapterId, mangaId, chapterNumber, mangaTitle, 9500);
+    if (hybridData) return hybridData;
   }
 
   return {

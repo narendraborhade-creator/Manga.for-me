@@ -4,7 +4,8 @@ import {
   getUpdates, 
   addUpdateNotification, 
   getUpdateSettings, 
-  saveUpdateSettings 
+  saveUpdateSettings,
+  syncBookmarkLatestChapter
 } from './storage.js';
 import { fetchMangaDetails } from './mangaApi.js';
 
@@ -147,6 +148,10 @@ export async function checkAllLibraryUpdates(onUpdateFound = null) {
     if (!res || !res.latestChapter) continue;
 
     const latestNum = parseFloat(res.latestChapter.chapter) || 0;
+    syncBookmarkLatestChapter(item.id, res.latestChapter.chapter, {
+      title: res.mangaTitle || item.title,
+      englishTitle: res.mangaEnglishTitle || item.englishTitle,
+    });
 
     // Determine user's last known chapter
     const histItem = history.find((h) => h.mangaId === item.id);

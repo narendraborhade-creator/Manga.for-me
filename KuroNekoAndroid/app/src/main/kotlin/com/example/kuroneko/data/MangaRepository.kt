@@ -59,8 +59,23 @@ class MangaRepository(context: Context) {
     }
 
     private val httpClient: OkHttpClient = getOrCreateHttpClient(appContext)
-    private val fastNetworkClient: OkHttpClient by lazy {
+    private val fastImageClient: OkHttpClient by lazy {
         httpClient.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+    private val liveClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .cache(null)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+    private val fastNetworkClient: OkHttpClient by lazy {
+        liveClient.newBuilder()
             .callTimeout(12, TimeUnit.SECONDS)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
@@ -827,7 +842,7 @@ class MangaRepository(context: Context) {
                 .header("User-Agent", webViewUserAgent)
                 .header("Referer", "https://weebcentral.com/")
                 .build()
-            httpClient.newCall(request).execute().use { resp ->
+            liveClient.newCall(request).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val html = resp.body?.string().orEmpty()
                     val articles = html.split("<article class=\"bg-base-300").drop(1)
@@ -862,7 +877,7 @@ class MangaRepository(context: Context) {
                 .header("User-Agent", webViewUserAgent)
                 .header("Referer", "https://mangakatana.com/")
                 .build()
-            httpClient.newCall(sReq).execute().use { sResp ->
+            liveClient.newCall(sReq).execute().use { sResp ->
                 if (sResp.isSuccessful) {
                     val sHtml = sResp.body?.string().orEmpty()
                     val cardPattern = Pattern.compile("<h3 class=\"title\"[^>]*>\\s*<a[^>]*href=\"https?://mangakatana\\.com/manga/([^\"/?#]+)\"[^>]*>([\\s\\S]*?)</a>", Pattern.CASE_INSENSITIVE)
@@ -908,7 +923,7 @@ class MangaRepository(context: Context) {
                 .url("https://graphql.anilist.co")
                 .post(reqBody)
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
+            liveClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val json = JSONObject(resp.body?.string().orEmpty())
                     val media = json.optJSONObject("data")?.optJSONObject("Media")
@@ -989,7 +1004,7 @@ class MangaRepository(context: Context) {
                 .header("Referer", "https://weebcentral.com/")
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            liveClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {
                     val html = response.body?.string().orEmpty()
                     val chPattern = Pattern.compile(
@@ -1075,12 +1090,18 @@ class MangaRepository(context: Context) {
         }
     }
 
+    private fun isBackendManagedPrefix(id: String): Boolean =
+        Regex("^(?:asura|flame|thunder|mk|vortex|webtoon)(?:_ch)?:", RegexOption.IGNORE_CASE).containsMatchIn(id)
+
     suspend fun getChapterPages(
         mangaId: String,
         chapterId: String,
         requestedChNum: String = "",
         requestedTitle: String = ""
     ): List<ReaderPage> = withContext(Dispatchers.IO) {
+        if (isBackendManagedPrefix(chapterId)) {
+            return@withContext emptyList()
+        }
         val num = if (requestedChNum.isNotBlank()) {
             requestedChNum.replace(Regex("[^0-9.]"), "").ifEmpty { "1" }
         } else {
@@ -1113,7 +1134,7 @@ class MangaRepository(context: Context) {
                         .header("Referer", "https://toonily.com/")
                         .header("Cookie", "toonily-mature=1")
                         .build()
-                    httpClient.newCall(request).execute().use { resp ->
+                    liveClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val html = readBoundedBody(resp.body)
                             val pageList = extractToonilyReaderImages(html, targetUrl)
@@ -1140,7 +1161,7 @@ class MangaRepository(context: Context) {
                         .header("User-Agent", webViewUserAgent)
                         .header("Referer", "https://manga18fx.com/")
                         .build()
-                    httpClient.newCall(request).execute().use { resp ->
+                    liveClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val html = readBoundedBody(resp.body)
                             val containerMatch = Pattern.compile("<div[^>]+class=[\"'][^\"']*(?:reading-content|read-content|chapter-content|wp-manga-chapter)[^\"']*[\"'][^>]*>([\\s\\S]{0,120000})", Pattern.CASE_INSENSITIVE).matcher(html)
@@ -1184,7 +1205,7 @@ class MangaRepository(context: Context) {
                     .header("Referer", "https://mangapill.com/")
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
+                liveClient.newCall(request).execute().use { response ->
                     if (response.isSuccessful) {
                         val html = response.body?.string().orEmpty()
                         val imgPattern = Pattern.compile("<img[^>]+(?:data-src|src)=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
@@ -1265,7 +1286,7 @@ class MangaRepository(context: Context) {
                     .header("Referer", "https://weebcentral.com/")
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
+                liveClient.newCall(request).execute().use { response ->
                     if (response.isSuccessful) {
                         val html = response.body?.string().orEmpty()
                         val imgPattern = Pattern.compile("<img[^>]+src=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
@@ -1336,7 +1357,7 @@ class MangaRepository(context: Context) {
                     .header("Referer", "https://mangakatana.com/")
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
+                liveClient.newCall(request).execute().use { response ->
                     if (response.isSuccessful) {
                         val html = readBoundedBody(response.body)
                         var bestUrls = emptyList<String>()
@@ -1407,7 +1428,7 @@ class MangaRepository(context: Context) {
                             .header("User-Agent", webViewUserAgent)
                             .header("Referer", "https://manga18fx.com/")
                             .build()
-                        httpClient.newCall(sReq).execute().use { sResp ->
+                        liveClient.newCall(sReq).execute().use { sResp ->
                             if (sResp.isSuccessful) {
                                 val sHtml = readBoundedBody(sResp.body)
                                 val cardPat = Pattern.compile("<a[^>]+href=\"(?:https?://manga18fx\\.com)?/manga/([^\"#?/]+)/?\"[^>]*?(?:title=\"([^\"]+)\")?", Pattern.CASE_INSENSITIVE)
@@ -1418,7 +1439,7 @@ class MangaRepository(context: Context) {
                                     if (!isAuthenticSeriesMatch(candTitle, titleFound) && !isAuthenticSeriesMatch(requestedTitle, titleFound)) continue
                                     val chUrl = "https://manga18fx.com/manga/$slugFound/chapter-$num"
                                     val chReq = Request.Builder().url(chUrl).header("User-Agent", webViewUserAgent).header("Referer", "https://manga18fx.com/").build()
-                                    httpClient.newCall(chReq).execute().use { chResp ->
+                                    liveClient.newCall(chReq).execute().use { chResp ->
                                         if (chResp.isSuccessful) {
                                             val chHtml = readBoundedBody(chResp.body)
                                             val pagesOut = extractHtmlImagePages(chHtml, "https://manga18fx.com") { lower ->
@@ -1439,7 +1460,7 @@ class MangaRepository(context: Context) {
                         val mdQ = URLEncoder.encode(candTitle.trim(), "UTF-8")
                         val mdUrl = "https://api.mangadex.org/manga?title=$mdQ&limit=3&contentRating[]=erotica&contentRating[]=pornographic"
                         val mdReq = Request.Builder().url(mdUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
-                        httpClient.newCall(mdReq).execute().use { mdResp ->
+                        liveClient.newCall(mdReq).execute().use { mdResp ->
                             if (mdResp.isSuccessful) {
                                 val mdJson = JSONObject(mdResp.body?.string().orEmpty())
                                 val dataArr = mdJson.optJSONArray("data")
@@ -1454,7 +1475,7 @@ class MangaRepository(context: Context) {
                                         if (mdId.isNotBlank()) {
                                             val feedUrl = "https://api.mangadex.org/manga/$mdId/feed?translatedLanguage[]=en&order[chapter]=asc&limit=300&contentRating[]=erotica&contentRating[]=pornographic"
                                             val feedReq = Request.Builder().url(feedUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
-                                            httpClient.newCall(feedReq).execute().use { feedResp ->
+                                            liveClient.newCall(feedReq).execute().use { feedResp ->
                                                 if (feedResp.isSuccessful) {
                                                     val chArr = JSONObject(feedResp.body?.string().orEmpty()).optJSONArray("data")
                                                     if (chArr != null) {
@@ -1471,7 +1492,7 @@ class MangaRepository(context: Context) {
                                                         }
                                                         if (!targetMdChId.isNullOrBlank()) {
                                                             val atHomeReq = Request.Builder().url("https://api.mangadex.org/at-home/server/$targetMdChId").header("User-Agent", "KuroNekoMobile/1.0").build()
-                                                            httpClient.newCall(atHomeReq).execute().use { atResp ->
+                                                            liveClient.newCall(atHomeReq).execute().use { atResp ->
                                                                 if (atResp.isSuccessful) {
                                                                     val atJson = JSONObject(atResp.body?.string().orEmpty())
                                                                     val bUrl = atJson.optString("baseUrl")
@@ -1510,7 +1531,7 @@ class MangaRepository(context: Context) {
             try {
                 val url = "https://api.mangadex.org/at-home/server/$mdId"
                 val request = Request.Builder().url(url).header("User-Agent", "KuroNekoMobile/1.0").build()
-                httpClient.newCall(request).execute().use { resp ->
+                liveClient.newCall(request).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val body = resp.body?.string().orEmpty()
                         val json = JSONObject(body)
@@ -1547,7 +1568,7 @@ class MangaRepository(context: Context) {
                     val mdQ = URLEncoder.encode(cand.trim(), "UTF-8")
                     val mdUrl = "https://api.mangadex.org/manga?title=$mdQ&limit=3"
                     val mdReq = Request.Builder().url(mdUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
-                    httpClient.newCall(mdReq).execute().use { mdResp ->
+                    liveClient.newCall(mdReq).execute().use { mdResp ->
                         if (mdResp.isSuccessful) {
                             val mdJson = JSONObject(mdResp.body?.string().orEmpty())
                             val dataArr = mdJson.optJSONArray("data")
@@ -1562,7 +1583,7 @@ class MangaRepository(context: Context) {
                                     if (mdId.isNotBlank()) {
                                         val feedUrl = "https://api.mangadex.org/manga/$mdId/feed?translatedLanguage[]=en&order[chapter]=asc&limit=500&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic"
                                         val feedReq = Request.Builder().url(feedUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
-                                        httpClient.newCall(feedReq).execute().use { feedResp ->
+                                        liveClient.newCall(feedReq).execute().use { feedResp ->
                                             if (feedResp.isSuccessful) {
                                                 val feedJson = JSONObject(feedResp.body?.string().orEmpty())
                                                 val chArr = feedJson.optJSONArray("data")
@@ -1581,7 +1602,7 @@ class MangaRepository(context: Context) {
                                                     if (!targetMdChId.isNullOrBlank()) {
                                                         val atHomeUrl = "https://api.mangadex.org/at-home/server/$targetMdChId"
                                                         val atHomeReq = Request.Builder().url(atHomeUrl).header("User-Agent", "KuroNekoMobile/1.0").build()
-                                                        httpClient.newCall(atHomeReq).execute().use { atResp ->
+                                                        liveClient.newCall(atHomeReq).execute().use { atResp ->
                                                             if (atResp.isSuccessful) {
                                                                 val atJson = JSONObject(atResp.body?.string().orEmpty())
                                                                 val bUrl = atJson.optString("baseUrl")
@@ -1619,14 +1640,199 @@ class MangaRepository(context: Context) {
         emptyList()
     }
 
+    private fun parseChapterNumber(ch: String): Double =
+        ch.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+
+    private fun sortAndBuildLiveDetails(
+        mangaId: String,
+        title: String,
+        chaptersList: MutableList<JSONObject>,
+        coverUrl: String = "",
+        isNsfw: Boolean = false
+    ): String {
+        if (chaptersList.isEmpty()) return ""
+        chaptersList.sortWith(Comparator { a, b ->
+            parseChapterNumber(b.optString("chapter")).compareTo(parseChapterNumber(a.optString("chapter")))
+        })
+        val json = JSONObject().apply {
+            put("id", mangaId)
+            put("title", title.ifBlank { "Manga" })
+            if (coverUrl.isNotBlank()) put("coverUrl", coverUrl)
+            put("totalChapters", chaptersList.size)
+            put("latestChapter", chaptersList.firstOrNull()?.optString("chapter") ?: "")
+            if (isNsfw) {
+                put("contentWarning", "CONTENT_WARNING_NSFW")
+                put("isNsfw", true)
+            }
+            val arr = JSONArray()
+            chaptersList.forEach { arr.put(it) }
+            put("chapters", arr)
+        }
+        return json.toString()
+    }
+
+    private fun fetchWeebCentralLiveChapters(mangaId: String, requestedTitle: String): MutableList<JSONObject> {
+        var wcSeriesId = resolveWeebCentralSeries(mangaId, requestedTitle)
+        if (wcSeriesId == null && requestedTitle.isNotBlank()) {
+            wcSeriesId = searchWeebCentralSeries(requestedTitle)
+            if (wcSeriesId == null) {
+                for (s in fetchAniListSynonyms(mangaId, requestedTitle)) {
+                    val found = searchWeebCentralSeries(s)
+                    if (found != null) {
+                        wcSeriesId = found
+                        break
+                    }
+                }
+            }
+        }
+        val chaptersList = mutableListOf<JSONObject>()
+        if (wcSeriesId == null || !wcSeriesId.matches(Regex("^[0-9A-Za-z]{26}$"))) return chaptersList
+        try {
+            val request = Request.Builder()
+                .url("https://weebcentral.com/series/$wcSeriesId/full-chapter-list")
+                .header("User-Agent", webViewUserAgent)
+                .header("Referer", "https://weebcentral.com/")
+                .header("Cache-Control", "no-cache")
+                .build()
+            liveClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return chaptersList
+                val html = response.body?.string().orEmpty()
+                val matcher = Pattern.compile(
+                    "<a[^>]+href=\"[^\"]*chapters/([0-9A-Z]{26})\"[^>]*>([\\s\\S]*?)</a>",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(html)
+                val seen = mutableSetOf<String>()
+                val chCacheMap = getOrCreateWcChapterMap(wcSeriesId)
+                while (matcher.find()) {
+                    val chapId = matcher.group(1).orEmpty()
+                    if (!seen.add(chapId)) continue
+                    val cleanText = matcher.group(2).orEmpty()
+                        .replace(Regex("<[^>]+>"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .replace(Regex("Last Read.*", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    val numMatch = Regex("(?:Chapter|Ch\\.?|Episode|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(cleanText)
+                        ?: Regex("([0-9.]+)").find(cleanText)
+                    val parsedNum = numMatch?.groupValues?.getOrNull(1)
+                    val chNum = parsedNum ?: "1"
+                    if (!parsedNum.isNullOrBlank()) {
+                        chCacheMap[parsedNum] = chapId
+                    }
+                    val isDuplicate = cleanText.equals("Chapter $chNum", true) ||
+                        cleanText.equals("Episode $chNum", true) ||
+                        cleanText.equals("Ch. $chNum", true) ||
+                        cleanText.equals("Ch $chNum", true) ||
+                        cleanText.equals(chNum, true)
+                    chaptersList.add(JSONObject().apply {
+                        put("id", "wc_ch:$chapId")
+                        put("chapter", chNum)
+                        put("title", if (cleanText.isNotBlank() && !isDuplicate) cleanText else "")
+                    })
+                }
+            }
+        } catch (_: Exception) {}
+        return chaptersList
+    }
+
+    private fun fetchKatanaLiveChapters(mangaId: String, requestedTitle: String): MutableList<JSONObject> {
+        var slug = resolveKatanaSlug(mangaId, requestedTitle)
+        if (slug == null && requestedTitle.isNotBlank()) {
+            slug = searchKatanaSlug(requestedTitle)
+            if (slug == null) {
+                for (s in fetchAniListSynonyms(mangaId, requestedTitle)) {
+                    val found = searchKatanaSlug(s)
+                    if (found != null) {
+                        slug = found
+                        break
+                    }
+                }
+            }
+        }
+        val chaptersList = mutableListOf<JSONObject>()
+        if (slug == null) return chaptersList
+        try {
+            val request = Request.Builder()
+                .url("https://mangakatana.com/manga/$slug")
+                .header("User-Agent", webViewUserAgent)
+                .header("Referer", "https://mangakatana.com/")
+                .header("Cache-Control", "no-cache")
+                .build()
+            liveClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return chaptersList
+                val html = response.body?.string().orEmpty()
+                val matcher = Pattern.compile(
+                    "<div class=\"chapter\"[^>]*>\\s*<a href=\"https://mangakatana\\.com/manga/[^/]+/([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(html)
+                val seen = mutableSetOf<String>()
+                while (matcher.find()) {
+                    val chSlug = matcher.group(1).orEmpty()
+                    if (!seen.add(chSlug)) continue
+                    val chRawText = matcher.group(2).orEmpty().replace(Regex("<[^>]+>"), "").trim()
+                    val numMatch = Regex("(?:Chapter|Ch\\.?|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(chRawText)
+                        ?: Regex("^c([0-9.]+)", RegexOption.IGNORE_CASE).find(chSlug)
+                        ?: Regex("([0-9.]+)").find(chRawText)
+                    val chNum = numMatch?.groupValues?.get(1) ?: chSlug.replace("c", "")
+                    val isDuplicate = chRawText.equals("Chapter $chNum", true) ||
+                        chRawText.equals("Ch. $chNum", true) ||
+                        chRawText.equals("Ch $chNum", true) ||
+                        chRawText.equals(chNum, true)
+                    chaptersList.add(JSONObject().apply {
+                        put("id", "kat_ch:$slug:$chSlug")
+                        put("chapter", chNum)
+                        put("title", if (chRawText.isNotBlank() && !isDuplicate) chRawText else "")
+                    })
+                }
+            }
+        } catch (_: Exception) {}
+        return chaptersList
+    }
+
+    private fun fetchMangaPillLiveChapters(mangaId: String): MutableList<JSONObject> {
+        val chaptersList = mutableListOf<JSONObject>()
+        if (!mangaId.matches(Regex("^[0-9]+/[a-z0-9-]+"))) return chaptersList
+        try {
+            val req = Request.Builder()
+                .url("https://mangapill.com/manga/$mangaId")
+                .header("User-Agent", webViewUserAgent)
+                .header("Referer", "https://mangapill.com/")
+                .header("Cache-Control", "no-cache")
+                .build()
+            liveClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return chaptersList
+                val html = resp.body?.string().orEmpty()
+                val matcher = Pattern.compile(
+                    "<a[^>]+href=\"/chapters/([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(html)
+                val seen = mutableSetOf<String>()
+                while (matcher.find()) {
+                    val mpPath = matcher.group(1).orEmpty().trim()
+                    if (!seen.add(mpPath)) continue
+                    val rawText = matcher.group(2).orEmpty().replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                    val chNum = Regex("([0-9]+(?:\\.[0-9]+)?)").find(rawText)?.groupValues?.get(1)
+                        ?: Regex("chapter-([0-9]+(?:\\.[0-9]+)?)", RegexOption.IGNORE_CASE).find(mpPath)?.groupValues?.get(1)
+                        ?: continue
+                    chaptersList.add(JSONObject().apply {
+                        put("id", "mp:$mpPath")
+                        put("chapter", chNum)
+                        put("title", rawText.takeIf { it.isNotBlank() && !it.equals("Chapter $chNum", true) } ?: "")
+                    })
+                }
+            }
+        } catch (_: Exception) {}
+        return chaptersList
+    }
+
     /**
      * Live upstream chapter synchronization.
-     * When a source uploads a new chapter (e.g. Chapter 36 when user was on Chapter 35),
-     * this queries the live source (WeebCentral full-chapter-list or MangaKatana),
-     * extracts all new chapters, and returns the updated chapter list!
+     * Queries live sources uncached, compares WeebCentral vs MangaKatana to surface the newest chapter,
+     * and handles Toonily, MangaDex (`md:`), Manga18fx (`m18:`), and MangaPill feeds natively.
      */
     fun getLiveMangaDetails(mangaId: String, requestedTitle: String): String {
-        if (mangaId.startsWith("ext:") || mangaId.startsWith("md:") || mangaId.startsWith("mangadex:")) {
+        if (mangaId.startsWith("ext:") ||
+            (isBackendManagedPrefix(mangaId) && !slugMap.containsKey(mangaId) && !wcSeriesMap.containsKey(mangaId))
+        ) {
             return ""
         }
 
@@ -1641,8 +1847,9 @@ class MangaRepository(context: Context) {
                         .header("User-Agent", webViewUserAgent)
                         .header("Referer", "https://toonily.com/")
                         .header("Cookie", "toonily-mature=1")
+                        .header("Cache-Control", "no-cache")
                         .build()
-                    httpClient.newCall(request).execute().use { resp ->
+                    liveClient.newCall(request).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val html = resp.body?.string().orEmpty()
                             if (!isCloudflareBlocked(resp.code, html)) {
@@ -1662,7 +1869,6 @@ class MangaRepository(context: Context) {
 
                                 val chaptersArr = extractToonilyChaptersJson(html, url, token)
                                 if (chaptersArr.length() == 0) {
-                                    // Try WP Madara /ajax/chapters/
                                     try {
                                         val ajaxReq = Request.Builder()
                                             .url("${url.trimEnd('/')}/ajax/chapters/")
@@ -1670,8 +1876,9 @@ class MangaRepository(context: Context) {
                                             .header("User-Agent", webViewUserAgent)
                                             .header("Referer", url)
                                             .header("X-Requested-With", "XMLHttpRequest")
+                                            .header("Cache-Control", "no-cache")
                                             .build()
-                                        httpClient.newCall(ajaxReq).execute().use { ajaxResp ->
+                                        liveClient.newCall(ajaxReq).execute().use { ajaxResp ->
                                             if (ajaxResp.isSuccessful) {
                                                 val ajaxHtml = ajaxResp.body?.string().orEmpty()
                                                 val extra = extractToonilyChaptersJson(ajaxHtml, url, token)
@@ -1681,7 +1888,6 @@ class MangaRepository(context: Context) {
                                     } catch (_: Exception) {}
                                 }
                                 if (chaptersArr.length() == 0) {
-                                    // Try /wp-admin/admin-ajax.php with postId
                                     val postIdMatch = Regex("manga-chapters-holder[\"'][^>]+data-id=[\"'](\\d+)[\"']|\\bpostid-(\\d+)\\b", RegexOption.IGNORE_CASE).find(html)
                                     val postId = postIdMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }.orEmpty()
                                     if (postId.isNotBlank()) {
@@ -1692,8 +1898,9 @@ class MangaRepository(context: Context) {
                                                 .header("User-Agent", webViewUserAgent)
                                                 .header("Referer", url)
                                                 .header("X-Requested-With", "XMLHttpRequest")
+                                                .header("Cache-Control", "no-cache")
                                                 .build()
-                                            httpClient.newCall(adminReq).execute().use { adminResp ->
+                                            liveClient.newCall(adminReq).execute().use { adminResp ->
                                                 if (adminResp.isSuccessful) {
                                                     val adminHtml = adminResp.body?.string().orEmpty()
                                                     val extra = extractToonilyChaptersJson(adminHtml, url, token)
@@ -1728,7 +1935,7 @@ class MangaRepository(context: Context) {
             return ""
         }
 
-        // 0. Manga18fx direct adult details
+        // 0b. Manga18fx direct adult details
         if (mangaId.startsWith("m18:") || mangaId.startsWith("manga18:")) {
             val slug = mangaId.replace(Regex("^(m18:|manga18:|manga18fx:)"), "").trimEnd('/').trim()
             try {
@@ -1737,8 +1944,9 @@ class MangaRepository(context: Context) {
                     .url(url)
                     .header("User-Agent", webViewUserAgent)
                     .header("Referer", "https://manga18fx.com/")
+                    .header("Cache-Control", "no-cache")
                     .build()
-                httpClient.newCall(request).execute().use { resp ->
+                liveClient.newCall(request).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val html = resp.body?.string().orEmpty()
                         val titleMatcher = Pattern.compile("<h1[^>]*>([\\s\\S]*?)</h1>", Pattern.CASE_INSENSITIVE).matcher(html)
@@ -1753,35 +1961,67 @@ class MangaRepository(context: Context) {
                         val quotedSlug = Pattern.quote(slug)
                         val chPattern = Pattern.compile("<a[^>]+href=\"(?:https?://manga18fx\\.com)?/manga/$quotedSlug/([^\"#?/]+)/?\"[^>]*>([\\s\\S]{0,300}?)</a>", Pattern.CASE_INSENSITIVE)
                         val chMatcher = chPattern.matcher(chScanHtml)
-                        val chaptersArr = JSONArray()
+                        val chaptersList = mutableListOf<JSONObject>()
                         val seen = mutableSetOf<String>()
                         while (chMatcher.find()) {
                             val chSlug = chMatcher.group(1).orEmpty()
                             if (!Regex("(?:chapter|ch|ep)", RegexOption.IGNORE_CASE).containsMatchIn(chSlug)) continue
                             if (!seen.add(chSlug)) continue
                             val rawText = chMatcher.group(2)?.replace(Regex("<[^>]+>"), " ")?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
-                            val cNum = Regex("([0-9]+(?:\\.[0-9]+)?)").find(chSlug)?.groupValues?.get(1) ?: (chaptersArr.length() + 1).toString()
-                            val cObj = JSONObject()
-                            cObj.put("id", "m18_ch:$slug:$chSlug")
-                            cObj.put("chapter", cNum)
-                            cObj.put("title", if (rawText.isNotBlank() && !rawText.contains("read", true)) rawText else "Chapter $cNum")
-                            chaptersArr.put(cObj)
+                            val cNum = Regex("([0-9]+(?:\\.[0-9]+)?)").find(chSlug)?.groupValues?.get(1) ?: (chaptersList.size + 1).toString()
+                            chaptersList.add(JSONObject().apply {
+                                put("id", "m18_ch:$slug:$chSlug")
+                                put("chapter", cNum)
+                                put("title", if (rawText.isNotBlank() && !rawText.contains("read", true)) rawText else "Chapter $cNum")
+                            })
                         }
-                        if (chaptersArr.length() > 0) {
-                            val resObj = JSONObject()
-                            resObj.put("id", mangaId)
-                            resObj.put("title", title)
-                            resObj.put("coverUrl", coverUrl)
-                            resObj.put("chapters", chaptersArr)
-                            resObj.put("totalChapters", chaptersArr.length())
-                            resObj.put("latestChapter", chaptersArr.getJSONObject(0).optString("chapter"))
-                            resObj.put("contentWarning", "CONTENT_WARNING_NSFW")
-                            resObj.put("isNsfw", true)
-                            return resObj.toString()
+                        if (chaptersList.isNotEmpty()) {
+                            return sortAndBuildLiveDetails(mangaId, title, chaptersList, coverUrl, isNsfw = true)
                         }
                     }
                 }
             } catch (_: Exception) {}
+            return ""
+        }
+
+        // 0c. MangaDex live English chapter feed
+        if (mangaId.startsWith("md:") || mangaId.startsWith("mangadex:")) {
+            val mdId = mangaId.replace(Regex("^(md:|mangadex:)"), "").trim()
+            if (mdId.isNotBlank()) {
+                try {
+                    val feedUrl = "https://api.mangadex.org/manga/$mdId/feed?translatedLanguage[]=en&order[chapter]=desc&limit=500&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic"
+                    val req = Request.Builder()
+                        .url(feedUrl)
+                        .header("User-Agent", "KuroNekoMobile/1.0")
+                        .header("Cache-Control", "no-cache")
+                        .build()
+                    liveClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val chArr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
+                            if (chArr != null) {
+                                val chaptersList = mutableListOf<JSONObject>()
+                                val seenNums = mutableSetOf<String>()
+                                for (i in 0 until chArr.length()) {
+                                    val chObj = chArr.optJSONObject(i) ?: continue
+                                    val attrs = chObj.optJSONObject("attributes") ?: continue
+                                    if (attrs.optInt("pages", 0) == 0 || attrs.optString("externalUrl").isNotBlank()) continue
+                                    val chNum = attrs.optString("chapter").trim().ifBlank { "1" }
+                                    if (!seenNums.add(chNum)) continue
+                                    val cTitle = attrs.optString("title").trim()
+                                    chaptersList.add(JSONObject().apply {
+                                        put("id", "md_ch:${chObj.optString("id")}")
+                                        put("chapter", chNum)
+                                        put("title", cTitle)
+                                    })
+                                }
+                                if (chaptersList.isNotEmpty()) {
+                                    return sortAndBuildLiveDetails(mangaId, requestedTitle, chaptersList)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
             return ""
         }
 
@@ -1791,182 +2031,26 @@ class MangaRepository(context: Context) {
                 return ""
             }
         }
-        // 1. Try WeebCentral series full-chapter-list (direct ULID or mapped series)
-        var wcSeriesId = resolveWeebCentralSeries(mangaId, requestedTitle)
-        if (wcSeriesId == null && requestedTitle.isNotBlank()) {
-            wcSeriesId = searchWeebCentralSeries(requestedTitle)
-            if (wcSeriesId == null) {
-                val syns = fetchAniListSynonyms(mangaId, requestedTitle)
-                for (s in syns) {
-                    val found = searchWeebCentralSeries(s)
-                    if (found != null) {
-                        wcSeriesId = found
-                        break
-                    }
-                }
-            }
-        }
-        if (wcSeriesId != null && wcSeriesId.matches(Regex("^[0-9A-Za-z]{26}$"))) {
-            try {
-                val url = "https://weebcentral.com/series/$wcSeriesId/full-chapter-list"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", webViewUserAgent)
-                    .header("Referer", "https://weebcentral.com/")
-                    .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val html = response.body?.string().orEmpty()
-                        val chPattern = Pattern.compile(
-                            "<a[^>]+href=\"[^\"]*chapters/([0-9A-Z]{26})\"[^>]*>([\\s\\S]*?)</a>",
-                            Pattern.CASE_INSENSITIVE
-                        )
-                        val matcher = chPattern.matcher(html)
-                        val chaptersList = mutableListOf<JSONObject>()
-                        val seen = mutableSetOf<String>()
-                        val chCacheMap = getOrCreateWcChapterMap(wcSeriesId)
-
-                        while (matcher.find()) {
-                            val chapId = matcher.group(1).orEmpty()
-                            if (seen.add(chapId)) {
-                                val rawText = matcher.group(2).orEmpty().replace(Regex("<[^>]+>"), " ").trim()
-                                val cleanText = rawText.replace(Regex("\\s+"), " ").replace(Regex("Last Read.*", RegexOption.IGNORE_CASE), "").trim()
-                                val numMatch = Regex("(?:Chapter|Ch\\.?|Episode|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(cleanText)
-                                    ?: Regex("([0-9.]+)").find(cleanText)
-                                val parsedNum = numMatch?.groupValues?.getOrNull(1)
-                                val chNum = parsedNum ?: "1"
-
-                                if (!parsedNum.isNullOrBlank()) {
-                                    chCacheMap[parsedNum] = chapId
-                                }
-
-                                val isDuplicate = cleanText.equals("Chapter $chNum", ignoreCase = true) ||
-                                                  cleanText.equals("Episode $chNum", ignoreCase = true) ||
-                                                  cleanText.equals("Ch. $chNum", ignoreCase = true) ||
-                                                  cleanText.equals("Ch $chNum", ignoreCase = true) ||
-                                                  cleanText.equals(chNum, ignoreCase = true)
-                                val titleToUse = if (cleanText.isNotBlank() && !isDuplicate) cleanText else ""
-
-                                val chObj = JSONObject().apply {
-                                    put("id", "wc_ch:$chapId")
-                                    put("chapter", chNum)
-                                    put("title", titleToUse)
-                                }
-                                chaptersList.add(chObj)
-                            }
-                        }
-
-                        if (chaptersList.isNotEmpty()) {
-                            // Sort descending (latest chapter first)
-                            chaptersList.sortWith(Comparator { a, b ->
-                                val nA = a.optString("chapter").toDoubleOrNull() ?: 0.0
-                                val nB = b.optString("chapter").toDoubleOrNull() ?: 0.0
-                                nB.compareTo(nA)
-                            })
-
-                            val json = JSONObject().apply {
-                                put("id", mangaId)
-                                put("title", requestedTitle.ifBlank { "Manga" })
-                                put("totalChapters", chaptersList.size)
-                                put("latestChapter", chaptersList.firstOrNull()?.optString("chapter") ?: "")
-                                val arr = JSONArray()
-                                chaptersList.forEach { arr.put(it) }
-                                put("chapters", arr)
-                            }
-                            return json.toString()
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+        // 1 & 2. Check WeebCentral and MangaKatana, picking whichever source has the newest chapter
+        val wcChapters = fetchWeebCentralLiveChapters(mangaId, requestedTitle)
+        val katChapters = fetchKatanaLiveChapters(mangaId, requestedTitle)
+        val bestList = listOf(wcChapters, katChapters)
+            .filter { it.isNotEmpty() }
+            .maxWithOrNull(Comparator { a, b ->
+                val maxA = a.maxOf { parseChapterNumber(it.optString("chapter")) }
+                val maxB = b.maxOf { parseChapterNumber(it.optString("chapter")) }
+                val cmp = maxA.compareTo(maxB)
+                if (cmp != 0) cmp else a.size.compareTo(b.size)
+            })
+        if (bestList != null) {
+            return sortAndBuildLiveDetails(mangaId, requestedTitle, bestList)
         }
 
-        // 2. Try MangaKatana
-        var slug = resolveKatanaSlug(mangaId, requestedTitle)
-        if (slug == null && requestedTitle.isNotBlank()) {
-            slug = searchKatanaSlug(requestedTitle)
-            if (slug == null) {
-                val syns = fetchAniListSynonyms(mangaId, requestedTitle)
-                for (s in syns) {
-                    val found = searchKatanaSlug(s)
-                    if (found != null) {
-                        slug = found
-                        break
-                    }
-                }
-            }
-        }
-
-        if (slug != null) {
-            try {
-                val url = "https://mangakatana.com/manga/$slug"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", webViewUserAgent)
-                    .header("Referer", "https://mangakatana.com/")
-                    .build()
-
-                httpClient.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val html = response.body?.string().orEmpty()
-                        val chPattern = Pattern.compile(
-                            "<div class=\"chapter\"[^>]*>\\s*<a href=\"https://mangakatana\\.com/manga/[^/]+/([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
-                            Pattern.CASE_INSENSITIVE
-                        )
-                        val matcher = chPattern.matcher(html)
-                        val chaptersList = mutableListOf<JSONObject>()
-                        val seen = mutableSetOf<String>()
-
-                        while (matcher.find()) {
-                            val chSlug = matcher.group(1).orEmpty()
-                            if (seen.add(chSlug)) {
-                                val chRawText = matcher.group(2).orEmpty().replace(Regex("<[^>]+>"), "").trim()
-                                val numMatch = Regex("(?:Chapter|Ch\\.?|Ep\\.?)\\s*([0-9.]+)", RegexOption.IGNORE_CASE).find(chRawText)
-                                    ?: Regex("^c([0-9.]+)", RegexOption.IGNORE_CASE).find(chSlug)
-                                    ?: Regex("([0-9.]+)").find(chRawText)
-                                val chNum = numMatch?.groupValues?.get(1) ?: chSlug.replace("c", "")
-
-                                val isDuplicate = chRawText.equals("Chapter $chNum", ignoreCase = true) ||
-                                                  chRawText.equals("Ch. $chNum", ignoreCase = true) ||
-                                                  chRawText.equals("Ch $chNum", ignoreCase = true) ||
-                                                  chRawText.equals(chNum, ignoreCase = true)
-                                val titleToUse = if (chRawText.isNotBlank() && !isDuplicate) chRawText else ""
-
-                                val chObj = JSONObject().apply {
-                                    put("id", "kat_ch:$slug:$chSlug")
-                                    put("chapter", chNum)
-                                    put("title", titleToUse)
-                                }
-                                chaptersList.add(chObj)
-                            }
-                        }
-
-                        if (chaptersList.isNotEmpty()) {
-                            // Sort descending (latest chapter first)
-                            chaptersList.sortWith(Comparator { a, b ->
-                                val nA = a.optString("chapter").toDoubleOrNull() ?: 0.0
-                                val nB = b.optString("chapter").toDoubleOrNull() ?: 0.0
-                                nB.compareTo(nA)
-                            })
-
-                            val json = JSONObject().apply {
-                                put("id", mangaId)
-                                put("title", requestedTitle.ifBlank { "Manga" })
-                                put("totalChapters", chaptersList.size)
-                                put("latestChapter", chaptersList.firstOrNull()?.optString("chapter") ?: "")
-                                val arr = JSONArray()
-                                chaptersList.forEach { arr.put(it) }
-                                put("chapters", arr)
-                            }
-                            return json.toString()
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+        // 3. MangaPill fallback for numeric/slug IDs
+        val mpChapters = fetchMangaPillLiveChapters(mangaId)
+        if (mpChapters.isNotEmpty()) {
+            return sortAndBuildLiveDetails(mangaId, requestedTitle, mpChapters)
         }
 
         return ""
@@ -2084,7 +2168,7 @@ class MangaRepository(context: Context) {
                 .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
                 .header("User-Agent", requestUserAgent(url))
 
-            fastNetworkClient.newCall(reqBuilder.build()).execute().use { response ->
+            fastImageClient.newCall(reqBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful || response.body == null) return null
 
                 val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L

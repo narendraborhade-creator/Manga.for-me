@@ -26,7 +26,7 @@ import {
 import { getFallbackCover, fetchMangaDetails, fetchMangaRecommendations, fetchMangaNews, cleanTitle, decodeHtml, deduplicateChapters, getReliableCoverUrl, fetchLiveCover, isMachineId, unwrapProxyUrl, KNOWN_SERIES_TITLES, isRedundantChapterTitle } from '../services/mangaApi';
 import { sanitizeSafeUrl } from '../../server/htmlUtils.js';
 import { searchNsfwSources, searchAllInstalledSources } from '../services/extensionManager';
-import { getReadChaptersForManga } from '../services/storage';
+import { getReadChaptersForManga, syncBookmarkLatestChapter } from '../services/storage';
 import { downloadChapterOffline, getDownloadedChaptersForManga, getDownloadedChaptersForMangaByAliases, deleteDownloadedChapter } from '../services/downloadManager';
 
 export default function MangaDetailModal({
@@ -373,6 +373,16 @@ export default function MangaDetailModal({
           const sortDir = chapterSortRef.current;
           if (mergedData.chapters && Array.isArray(mergedData.chapters) && mergedData.chapters.length > 0) {
             const uniqueChapters = deduplicateChapters(mergedData.chapters);
+            const highestCh = uniqueChapters.reduce((best, ch) => {
+              const n = parseFloat(ch.chapter);
+              return !isNaN(n) && n > best ? n : best;
+            }, -1);
+            if (highestCh > 0) {
+              syncBookmarkLatestChapter(mergedData.id || currentId, String(highestCh), {
+                title: mergedData.title,
+                englishTitle: mergedData.englishTitle,
+              });
+            }
             const sorted = uniqueChapters.sort((a, b) => {
               const numA = parseFloat(a.chapter);
               const numB = parseFloat(b.chapter);

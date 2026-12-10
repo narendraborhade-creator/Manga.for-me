@@ -112,6 +112,35 @@ export const setBookmark = (mangaId, mangaData, status = 'reading') => {
   return bookmarks;
 };
 
+export const syncBookmarkLatestChapter = (mangaId, latestChapter, meta = {}) => {
+  if (!mangaId || !latestChapter) return false;
+  const bookmarks = getBookmarks();
+  const targetNorm = getNormalizedMangaKey(mangaId, meta.title, meta.englishTitle);
+  let targetKey = bookmarks[mangaId] ? mangaId : null;
+  if (!targetKey) {
+    for (const [k, b] of Object.entries(bookmarks)) {
+      if (b.aliasId === mangaId || (targetNorm && getNormalizedMangaKey(b.id, b.title, b.englishTitle) === targetNorm)) {
+        targetKey = k;
+        break;
+      }
+    }
+  }
+  if (!targetKey) return false;
+  const existing = bookmarks[targetKey];
+  const nextNum = parseFloat(String(latestChapter).replace(/[^0-9.]/g, '')) || 0;
+  const prevNum = parseFloat(String(existing.latestChapter || '').replace(/[^0-9.]/g, '')) || 0;
+  if (nextNum > 0 && nextNum <= prevNum && existing.latestChapter && existing.latestChapter !== 'Unknown') {
+    return false;
+  }
+  bookmarks[targetKey] = {
+    ...existing,
+    latestChapter: String(latestChapter),
+    updatedAt: new Date().toISOString(),
+  };
+  safeSet(KEYS.BOOKMARKS, bookmarks);
+  return true;
+};
+
 export const removeBookmark = (mangaId, title = '', englishTitle = '') => {
   const bookmarks = getBookmarks();
   const targetNorm = getNormalizedMangaKey(mangaId, title, englishTitle);

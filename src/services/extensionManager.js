@@ -5,7 +5,7 @@
 
 import { 
   getApiBaseUrl, 
-  canUseBackendApi,
+  resolveApiTargetBase,
   resolveBackendApiUrl,
   fetchClientHtml, 
   fetchClientPage,
@@ -43,9 +43,9 @@ function withSourceError(items, errorMeta = null) {
   return list;
 }
 
-async function fetchBackendSourceCatalog(sourceId, mode, q, homeParam = '', timeoutMs = 5500) {
-  if (!canUseBackendApi()) return null;
-  const baseUrl = getApiBaseUrl();
+async function fetchBackendSourceCatalog(sourceId, mode, q, homeParam = '', timeoutMs = 5500, { allowHybridFallback = true } = {}) {
+  const baseUrl = resolveApiTargetBase(allowHybridFallback);
+  if (baseUrl === null) return null;
   const normalizeItems = (list) => (Array.isArray(list) ? list : []).map((item) => (
     item && typeof item === 'object' && item.coverUrl
       ? { ...item, coverUrl: resolveBackendApiUrl(item.coverUrl, baseUrl) }
@@ -161,7 +161,7 @@ export const DEFAULT_PREINSTALLED_EXTENSIONS = [
     isPinned: false,
     contentWarning: 'CONTENT_WARNING_SAFE',
     sources: [
-      { id: 'flame', name: 'Flame Comics', language: 'en', homeUrl: 'https://flamecomics.me', badge: 'Weekly Action' }
+      { id: 'flame', name: 'Flame Comics', language: 'en', homeUrl: 'https://flamecomics.xyz', badge: 'Weekly Action' }
     ]
   },
   {
@@ -1163,7 +1163,7 @@ async function fetchMangaDexSourceManga(mode = 'popular', query = '', showNsfw =
       } catch {}
     }
 
-    if (!json && canUseBackendApi()) {
+    if (!json && resolveApiTargetBase(true) !== null) {
       try {
         const srv = await fetchBackendSourceCatalog(nsfwOnly ? 'mangadex_nsfw' : 'mangadex', mode, query, '', 6500);
         if (srv && srv.items.length > 0) return srv.items;
@@ -1287,8 +1287,8 @@ export async function fetchToonilySourceManga(mode = 'popular', query = '') {
   let lastError = '';
 
   const tryBackendToonily = async () => {
-    if (!canUseBackendApi()) return [];
-    const baseUrl = getApiBaseUrl();
+    const baseUrl = resolveApiTargetBase(true);
+    if (baseUrl === null) return [];
     const qs = `action=${action}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
     const endpoints = baseUrl
       ? [`${baseUrl}/api/toonily?${qs}`]
@@ -1977,10 +1977,10 @@ export async function fetchGenericExtensionManga(sourceMeta, mode = 'popular', q
   let lastUrl = candidateUrls[0] || baseHome;
   let cfHits = 0;
 
-  for (const targetUrl of candidateUrls) {
+  for (const targetUrl of candidateUrls.slice(0, q ? 2 : 3)) {
     lastUrl = targetUrl;
     try {
-      const page = await fetchClientPage(targetUrl, { referer: referer || baseHome, timeoutMs: 6500 });
+      const page = await fetchClientPage(targetUrl, { referer: referer || baseHome, timeoutMs: 4500 });
       if (page.finalUrl && !isSameSiteDomain(targetUrl, page.finalUrl)) {
         try {
           lastError = `${sourceName} redirected to an external site (${new URL(page.finalUrl).hostname})`;
@@ -2071,25 +2071,43 @@ async function fetchSourceCatalog(sourceId, mode = 'popular', query = '', source
     (id === 'asura' || id.includes('asura') || metaHomeHost.includes('asura')) ? 'asura' :
     (id === 'flame' || id.includes('flame') || metaHomeHost.includes('flamecomics')) ? 'flame' :
     (id === 'thunder' || id.includes('thunder') || metaHomeHost.includes('thunderscans')) ? 'thunder' :
-    (id === 'mk' || id === 'kakalot' || id === 'mangakakalot' || metaHomeHost.includes('kakamanga') || metaHomeHost.includes('mangakakalot') || metaHomeHost.includes('manganato')) ? 'mk' :
+    (id === 'mk' || id === 'kakalot' || id === 'mangakakalot' || metaHomeHost.includes('kakamanga') || metaHomeHost.includes('mangagoku') || metaHomeHost.includes('mangakakalot') || metaHomeHost.includes('manganato')) ? 'mk' :
     (id === 'webtoon' || id === 'webtoons' || metaHomeHost === 'webtoons.com' || metaHomeHost.endsWith('.webtoons.com')) ? 'webtoon' :
     null;
 
-  if (matchedServerId) {
+  const isSpaOrServerPreferred = ['asura', 'flame', 'thunder', 'mk', 'webtoon'].includes(matchedServerId || '');
+  if (matchedServerId && (!hasNativeBridge || isSpaOrServerPreferred)) {
     try {
-      const srv = await fetchBackendSourceCatalog(matchedServerId, mode, q, homeParam, 5000);
+      const srv = await fetchBackendSourceCatalog(matchedServerId, mode, q, homeParam, 5500);
       if (srv && srv.items.length > 0) return srv.items;
     } catch {}
   }
 
   if (matchedServerId === 'md') {
-    return await fetchMangaDexSourceManga(mode, q, Boolean(sourceMeta?.isNsfw || isNsfwAllowed()));
+    const mdRes = await fetchMangaDexSourceManga(mode, q, Boolean(sourceMeta?.isNsfw || isNsfwAllowed()));
+    if (mdRes.length > 0 || !hasNativeBridge) return mdRes;
   }
   if (matchedServerId === 'kat') {
-    return await fetchMangaKatanaSourceManga(mode, q);
+    const katRes = await fetchMangaKatanaSourceManga(mode, q);
+    if (katRes.length > 0) return katRes;
+    if (hasNativeBridge) {
+      try {
+        const srv = await fetchBackendSourceCatalog('kat', mode, q, homeParam, 5500);
+        if (srv && srv.items.length > 0) return srv.items;
+      } catch {}
+    }
+    return katRes;
   }
   if (matchedServerId === 'wc') {
-    return await fetchWeebCentralSourceManga(mode, q);
+    const wcRes = await fetchWeebCentralSourceManga(mode, q);
+    if (wcRes.length > 0) return wcRes;
+    if (hasNativeBridge) {
+      try {
+        const srv = await fetchBackendSourceCatalog('wc', mode, q, homeParam, 5500);
+        if (srv && srv.items.length > 0) return srv.items;
+      } catch {}
+    }
+    return wcRes;
   }
 
   const isNsfw = sourceMeta?.contentWarning === 'CONTENT_WARNING_SAFE'

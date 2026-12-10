@@ -7,13 +7,13 @@ const HEADERS = {
   'User-Agent': USER_AGENT,
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
   'Accept-Language': 'en-US,en;q=0.9',
-  'Referer': 'https://www.kakamanga.com/',
+  'Referer': 'https://www.mangagoku.com/',
 };
 
 import { decodeHtml, cleanTitle, getFallbackCover, createBoundedCache } from './htmlUtils.js';
 import { extractBestImgUrlFromTag } from './nsfwParsers.js';
 
-const BASE_URL = 'https://www.kakamanga.com';
+const BASE_URL = 'https://www.mangagoku.com';
 
 // Bounded in-memory cache
 const cache = createBoundedCache({ maxEntries: 400, ttlMs: 15 * 60 * 1000 });
@@ -36,13 +36,13 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
 function parseKakalotList(html, { includeTotalChapters = false } = {}) {
   const list = [];
   const seen = new Set();
-  const parts = html.split(/<div class="itemupdate|<div class="list-truyen-item-wrap/i);
+  const parts = html.split(/<div class="group relative flex flex-col gap-1\.5|<div class="itemupdate|<div class="list-truyen-item-wrap/i);
 
   for (let i = 1; i < parts.length; i++) {
     const block = parts[i];
-    const linkMatch = block.match(/href="(?:https?:\/\/(?:www\.)?kakamanga\.com)?\/manga\/([^"/?#]+)"/i);
+    const linkMatch = block.match(/href="(?:https?:\/\/(?:www\.)?(?:kakamanga|mangagoku)\.com)?\/manga\/([^"/?#]+)"/i);
     const imgMatch = block.match(/<img\b([^>]*)>/i);
-    const altMatch = block.match(/<img[^>]+alt="([^"]*)"/i);
+    const altMatch = block.match(/<img[^>]+alt="([^"]*)"/i) || block.match(/<a[^>]+title="([^"]*)"[^>]*href="(?:https?:\/\/(?:www\.)?(?:kakamanga|mangagoku)\.com)?\/manga\//i);
 
     if (!linkMatch) continue;
     const slug = linkMatch[1];
@@ -60,7 +60,10 @@ function parseKakalotList(html, { includeTotalChapters = false } = {}) {
       rawCover = rawCover.replace('https://www.mangakakalot.gg', '');
     }
 
-    const chMatch = block.match(/href="[^"]*\/chapter-([0-9.]+)"[^>]*title="([^"]+)"/i) || block.match(/<a[^>]*href="[^"]*\/chapter-([0-9.]+)"[^>]*>([^<]+)<\/a>/i);
+    const chMatch =
+      block.match(/href="[^"]*\/chapter-([0-9.]+)"[^>]*title="([^"]+)"/i) ||
+      block.match(/<a[^>]*href="[^"]*\/chapter-([0-9.]+)"[^>]*>([^<]+)<\/a>/i) ||
+      block.match(/>Ch\s*([0-9.]+)<\/span>/i);
     const clean = cleanTitle(rawTitle);
     const coverUrl = rawCover
       ? (rawCover.startsWith('/api/image-proxy') ? rawCover : `/api/image-proxy?url=${encodeURIComponent(rawCover)}`)
@@ -281,12 +284,13 @@ export async function getMangaKakalotChapterPages(rawChapterId) {
 
     for (const tagMatch of imgTags) {
       const u = extractBestImgUrlFromTag(tagMatch[0], BASE_URL);
-      if (!u || !u.startsWith('http')) continue;
+      if (!u || !u.startsWith('http') || u.includes('/thumb/')) continue;
       if (u.includes('avatar') || u.includes('logo') || u.includes('icon') || u.includes('banner')) continue;
       const isChapterHost =
         Boolean(readerBlockMatch) ||
         u.includes('2xstorage.com/') ||
         u.includes('kakamanga.com/') ||
+        u.includes('mangagoku.com/') ||
         /chapter[^"]*\.(?:jpg|jpeg|png|webp|avif)/i.test(u);
       if (!isChapterHost) continue;
       if (!seenUrls.has(u)) {

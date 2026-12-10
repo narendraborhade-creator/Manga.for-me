@@ -531,7 +531,7 @@ export default function App() {
   }, [refreshStorageData]);
 
   // Mobile Device Back Button & Step-by-Step Navigation Integration
-  const isSubView = isCommandPaletteOpen || readerState.active || Boolean(selectedMangaId) || isBackupOpen || activeTab !== 'manga';
+  const isSubView = isCommandPaletteOpen || readerState.active || Boolean(selectedMangaId) || isBackupOpen || Boolean(searchQuery.trim()) || selectedGenre !== 'All' || selectedSource !== 'All' || activeTab !== 'manga';
   const isSubViewRef = useRef(false);
 
   const handleStepBack = useCallback(() => {
@@ -554,13 +554,20 @@ export default function App() {
       setSelectedMangaPreview(null);
       return true;
     }
+    if (searchQuery.trim() || selectedGenre !== 'All' || selectedSource !== 'All') {
+      setSearchQuery('');
+      setSelectedGenre('All');
+      setSelectedSource('All');
+      if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+      return true;
+    }
     if (activeTab !== 'manga') {
       setActiveTab('manga');
       if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
       return true;
     }
     return false;
-  }, [isCommandPaletteOpen, isBackupOpen, readerState.active, selectedMangaId, activeTab, refreshStorageData]);
+  }, [isCommandPaletteOpen, isBackupOpen, readerState.active, selectedMangaId, searchQuery, selectedGenre, selectedSource, activeTab, refreshStorageData]);
 
   const handleStepBackRef = useRef(handleStepBack);
   useEffect(() => {

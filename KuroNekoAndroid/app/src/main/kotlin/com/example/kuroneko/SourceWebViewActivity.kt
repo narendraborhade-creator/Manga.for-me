@@ -214,6 +214,18 @@ class SourceWebViewActivity : ComponentActivity() {
                 }
             }
 
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "Connection error"
+                    subtitleView.text = "Load error: $desc — tap Reload or Done"
+                }
+            }
+
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 if (::webView.isInitialized) {
                     (webView.parent as? ViewGroup)?.removeView(webView)
