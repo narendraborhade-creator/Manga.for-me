@@ -181,6 +181,52 @@ export default function ReaderSettingsModal({
           />
         </div>
 
+        {/* Warm Eye-Care Blue Light Filter */}
+        <div>
+          <div className="flex items-center justify-between text-xs text-slate-300 mb-1.5">
+            <span className="flex items-center gap-1.5">
+              <Sun className="w-3.5 h-3.5 text-amber-300" />
+              <span>Warm Eye-Care Filter</span>
+            </span>
+            <span className="text-amber-400 font-bold">{settings.warmTint ?? 0}%</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="40"
+            step="5"
+            value={settings.warmTint ?? 0}
+            onChange={(e) => updateSetting('warmTint', Number(e.target.value))}
+            className="w-full accent-amber-400 cursor-pointer"
+          />
+        </div>
+
+        {/* Canvas Zoom Scale */}
+        <div>
+          <label className="text-xs text-slate-300 block mb-1.5 font-medium flex items-center justify-between">
+            <span>Reader Zoom</span>
+            <span className="text-[10px] text-amber-400 font-bold uppercase">
+              {settings.zoomScale ?? 1}x
+            </span>
+          </label>
+          <div className="grid grid-cols-4 gap-1.5">
+            {[1, 1.15, 1.3, 1.5].map((z) => (
+              <button
+                key={z}
+                type="button"
+                onClick={() => updateSetting('zoomScale', z)}
+                className={`py-1.5 rounded-lg text-xs font-semibold border text-center transition-all ${
+                  (settings.zoomScale ?? 1) === z
+                    ? 'bg-amber-500 border-amber-400 text-slate-950'
+                    : 'bg-slate-800 border-white/5 text-slate-400 hover:text-white'
+                }`}
+              >
+                {z}x
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Page Container Width / Phone Fit Mode */}
         <div>
           <label className="text-xs text-slate-300 block mb-1.5 font-medium flex items-center justify-between">

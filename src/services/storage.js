@@ -23,6 +23,9 @@ export const DEFAULT_SETTINGS = {
   readingDirection: 'ltr', // 'ltr' | 'rtl' (for single/double)
   continuousScroll: true, // Infinite continuous chapter scrolling (like Mihon)
   autoScrollSpeed: 2, // 1 = slow, 2 = normal, 3 = fast, 4 = turbo
+  brightness: 100, // 40..100
+  warmTint: 0, // 0..40 amber eye-care overlay opacity %
+  zoomScale: 1, // 1 | 1.15 | 1.3 | 1.5
 };
 
 // Safe JSON parser

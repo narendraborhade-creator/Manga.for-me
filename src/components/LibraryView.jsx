@@ -13,8 +13,11 @@ import {
   ArrowUpDown,
   Plus,
   FolderPlus,
-  HardDrive
+  HardDrive,
+  RefreshCw,
+  Sparkles
 } from 'lucide-react';
+import { checkAllLibraryUpdates } from '../services/updateService';
 import { 
   getHistory, 
   getUpdates,
@@ -43,6 +46,8 @@ export default function LibraryView({
   const [sortBy, setSortBy] = useState(() => getLibrarySort()); // 'alpha_asc' | 'alpha_desc' | 'unread' | 'total_ch' | 'last_read'
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [isSyncingUpdates, setIsSyncingUpdates] = useState(false);
   const [downloadedMangaList, setDownloadedMangaList] = useState(() => getAllDownloadedManga() || []);
 
   useEffect(() => {
@@ -139,6 +144,27 @@ export default function LibraryView({
     return map;
   }, [history]);
 
+  const computeUnreadCount = (item, histEntry) => {
+    if (!item || item.isOfflineEntry) return 0;
+    const latest = parseFloat(String(item.latestChapter || item.totalChapters || '').replace(/[^0-9.]/g, '')) || 0;
+    const read = histEntry?.chapterNumber
+      ? (parseFloat(String(histEntry.chapterNumber).replace(/[^0-9.]/g, '')) || 0)
+      : 0;
+    if (latest > 0 && read > 0 && latest > read) {
+      return Math.max(1, Math.floor(latest - read));
+    }
+    return 0;
+  };
+
+  const handleSyncLibrary = async () => {
+    if (isSyncingUpdates) return;
+    setIsSyncingUpdates(true);
+    try {
+      await checkAllLibraryUpdates();
+    } catch {}
+    setIsSyncingUpdates(false);
+  };
+
   // Statistics
   const totalReadChapters = history.reduce((acc, cur) => acc + (cur.readChapters?.length || 1), 0);
   const readingCount = bookmarkList.filter((b) => (b.category || b.status) === 'Reading' || b.status === 'reading').length;
@@ -200,7 +226,10 @@ export default function LibraryView({
             (item.title && String(item.title).toLowerCase().includes(q)) || 
             (item.englishTitle && String(item.englishTitle).toLowerCase().includes(q));
 
-          return matchesCat && matchesSearch;
+          const unreadCount = computeUnreadCount(item, historyMap.get(item.id));
+          const matchesUnread = !unreadOnly || unreadCount > 0 || updatesByManga.has(item.id);
+
+          return matchesCat && matchesSearch && matchesUnread;
         });
 
     // Sort list
@@ -216,9 +245,9 @@ export default function LibraryView({
         return countB - countA;
       }
       if (sortBy === 'unread') {
-        const hasUpA = updatesByManga.has(a.id) ? 1 : 0;
-        const hasUpB = updatesByManga.has(b.id) ? 1 : 0;
-        return hasUpB - hasUpA;
+        const unreadA = computeUnreadCount(a, historyMap.get(a.id)) || (updatesByManga.has(a.id) ? 1 : 0);
+        const unreadB = computeUnreadCount(b, historyMap.get(b.id)) || (updatesByManga.has(b.id) ? 1 : 0);
+        return unreadB - unreadA;
       }
       if (sortBy === 'last_read') {
         const timeA = historyMap.get(a.id)?.updatedAt ? new Date(historyMap.get(a.id).updatedAt).getTime() : 0;
@@ -229,7 +258,7 @@ export default function LibraryView({
     });
 
     return result;
-  }, [bookmarkList, downloadedMangaList, activeCategory, searchQuery, sortBy, updatesByManga, historyMap]);
+  }, [bookmarkList, downloadedMangaList, activeCategory, searchQuery, sortBy, unreadOnly, updatesByManga, historyMap]);
 
   const handleDeleteDownloaded = async (e, mangaId) => {
     if (e) e.stopPropagation();
@@ -355,7 +384,34 @@ export default function LibraryView({
             />
           </div>
 
-          <div className="flex items-center gap-2 justify-end">
+          <div className="flex items-center gap-2 justify-end flex-wrap">
+            {/* Unread Filter Pill */}
+            <button
+              type="button"
+              onClick={() => setUnreadOnly((prev) => !prev)}
+              className={`px-3 py-2 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all cursor-pointer ${
+                unreadOnly
+                  ? 'bg-amber-500 border-amber-400 text-slate-950 shadow-sm'
+                  : 'bg-slate-900/90 border-white/10 hover:border-white/20 text-slate-300'
+              }`}
+              title="Filter titles with unread chapters"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Unread</span>
+            </button>
+
+            {/* Quick Library Chapter Sync */}
+            <button
+              type="button"
+              onClick={handleSyncLibrary}
+              disabled={isSyncingUpdates}
+              className="px-3 py-2 rounded-xl bg-slate-900/90 border border-white/10 hover:border-amber-400/40 text-slate-300 hover:text-amber-300 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+              title="Sync latest chapters across all bookmarked series"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUpdates ? 'animate-spin text-amber-400' : ''}`} />
+              <span>{isSyncingUpdates ? 'Syncing...' : 'Sync'}</span>
+            </button>
+
             {/* Sorting Select */}
             <div className="relative flex items-center">
               <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
@@ -493,9 +549,11 @@ export default function LibraryView({
                         {offlineCount} offline ch
                       </span>
                     )}
-                    {updateObj && (
+                    {(updateObj || computeUnreadCount(item, histEntry) > 0) && (
                       <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-amber-500 text-slate-950 animate-pulse">
-                        Ch. {updateObj.chapterNumber}
+                        {computeUnreadCount(item, histEntry) > 0
+                          ? `+${computeUnreadCount(item, histEntry)} unread`
+                          : `Ch. ${updateObj.chapterNumber}`}
                       </span>
                     )}
                   </div>
@@ -601,9 +659,9 @@ export default function LibraryView({
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
-                  ) : updateObj ? (
-                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-rose-500 text-white animate-pulse">
-                      NEW
+                  ) : (updateObj || computeUnreadCount(item, histEntry) > 0) ? (
+                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-amber-500 text-slate-950 animate-pulse">
+                      {computeUnreadCount(item, histEntry) > 0 ? `+${computeUnreadCount(item, histEntry)}` : 'NEW'}
                     </span>
                   ) : null}
                 </div>
@@ -704,9 +762,11 @@ export default function LibraryView({
 
                   {/* Status & Update Badges */}
                   <div className="absolute top-2 left-2 z-10 flex flex-col gap-1 items-start">
-                    {updateObj && (
+                    {(updateObj || computeUnreadCount(item, histEntry) > 0) && (
                       <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider bg-amber-500 text-slate-950 shadow-md shadow-amber-500/40 animate-pulse">
-                        NEW CH. {updateObj.chapterNumber}
+                        {computeUnreadCount(item, histEntry) > 0
+                          ? `+${computeUnreadCount(item, histEntry)} NEW`
+                          : `NEW CH. ${updateObj.chapterNumber}`}
                       </span>
                     )}
                     <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-black/70 backdrop-blur-md border ${

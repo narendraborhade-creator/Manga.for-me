@@ -893,6 +893,8 @@ export default function App() {
                         <Suspense fallback={<div className="h-[460px] rounded-3xl bg-slate-900/60 animate-pulse border border-white/10" />}>
                           <ResponsiveHeroBanner
                             logoUrl={logoImg}
+                            showHeader={false}
+                            posterImageUrl={spotlightItems[0]?.coverUrl}
                             backgroundImageUrl={spotlightItems[0]?.bannerUrl || spotlightItems[0]?.coverUrl || 'https://images.unsplash.com/photo-1579783900882-c0d3dad7b119?q=80&w=2000&auto=format&fit=crop'}
                             title={spotlightItems[0]?.englishTitle || spotlightItems[0]?.title || 'Universe of Manga'}
                             titleLine2={spotlightItems[0]?.author ? `by ${spotlightItems[0]?.author}` : 'Official Release'}
@@ -1418,7 +1420,7 @@ export default function App() {
 
       {/* Floating Real-Time Update Alert Toast */}
       {activeToast && (
-        <div className="fixed bottom-20 sm:bottom-6 right-3 sm:right-6 left-3 sm:left-auto z-50 max-w-sm sm:w-auto bg-[#0c1017]/95 border border-amber-500/40 rounded-2xl shadow-2xl p-4 flex items-center gap-3 backdrop-blur-xl animate-fadeIn text-white">
+        <div className="fixed top-20 sm:top-24 right-3 sm:right-6 left-3 sm:left-auto z-50 max-w-sm sm:w-auto bg-[#0c1017]/95 border border-amber-500/40 rounded-2xl shadow-2xl p-3.5 sm:p-4 flex items-center gap-3 backdrop-blur-xl animate-fadeIn text-white">
           <div className="w-12 h-16 rounded-xl overflow-hidden bg-slate-950 flex-shrink-0 border border-white/10 shadow-md">
             <img
               src={activeToast.coverUrl}

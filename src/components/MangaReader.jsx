@@ -80,6 +80,8 @@ export default function MangaReader({
   const activeChapterIdRef = useRef(chapterId);
   const activePageNumberRef = useRef(1);
   const currentHandledChapterIdRef = useRef(chapterId);
+  const prefetchedChaptersRef = useRef(new Map());
+  const prefetchInFlightRef = useRef(new Set());
 
   useEffect(() => {
     activeChapterIdRef.current = activeChapterId;
@@ -242,6 +244,8 @@ export default function MangaReader({
       readingDirection: saved.readingDirection || 'ltr',
       autoScrollSpeed: saved.autoScrollSpeed || 2,
       brightness: saved.brightness ?? 100,
+      warmTint: saved.warmTint ?? 0,
+      zoomScale: saved.zoomScale ?? 1,
       continuousScroll: saved.continuousScroll !== undefined ? saved.continuousScroll : true,
       tapZones: saved.tapZones !== undefined ? saved.tapZones : true,
       visualFilter: saved.visualFilter || 'normal',
@@ -530,6 +534,45 @@ export default function MangaReader({
     }
   }, [activeChapterId, activePageNumber, loadedChapters]);
 
+  // Background Next-Chapter Preloader (fetches pages & warms initial images at >= 65% chapter progress)
+  useEffect(() => {
+    if (!nextChapter?.id || !mangaId) return;
+    const total = Math.max(1, activeTotalPages || 1);
+    const nearEnd = activePageNumber / total >= 0.65 || total - activePageNumber <= 3;
+    if (!nearEnd) return;
+
+    const targetId = String(nextChapter.id);
+    if (
+      loadedChapters.some((c) => String(c.id) === targetId) ||
+      prefetchedChaptersRef.current.has(targetId) ||
+      prefetchInFlightRef.current.has(targetId)
+    ) {
+      return;
+    }
+
+    prefetchInFlightRef.current.add(targetId);
+    fetchChapterPages(nextChapter.id, mangaId, nextChapter.chapter, mangaTitle)
+      .then((data) => {
+        if (data && Array.isArray(data.pages) && data.pages.length > 0) {
+          if (prefetchedChaptersRef.current.size >= 3) {
+            const oldestKey = prefetchedChaptersRef.current.keys().next().value;
+            prefetchedChaptersRef.current.delete(oldestKey);
+          }
+          prefetchedChaptersRef.current.set(targetId, data);
+          data.pages.slice(0, 3).forEach((p) => {
+            if (p?.url) {
+              const preloadImg = new Image();
+              preloadImg.src = p.url;
+            }
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefetchInFlightRef.current.delete(targetId);
+      });
+  }, [activeChapterId, activePageNumber, activeTotalPages, nextChapter, loadedChapters, mangaId, mangaTitle]);
+
   // Seamless Next Chapter Auto-loader
   const loadNextChapter = useCallback(async () => {
     if (isLoadingNextRef.current) return;
@@ -563,7 +606,10 @@ export default function MangaReader({
     setNextChapterError(null);
 
     try {
-      const data = await fetchChapterPages(nextChap.id, mangaId, nextChap.chapter, mangaTitle);
+      const nextKey = String(nextChap.id);
+      const cachedNext = prefetchedChaptersRef.current.get(nextKey);
+      const data = cachedNext || await fetchChapterPages(nextChap.id, mangaId, nextChap.chapter, mangaTitle);
+      if (cachedNext) prefetchedChaptersRef.current.delete(nextKey);
       if (!data || !data.pages || data.pages.length === 0) {
         throw new Error(data?.warning || 'Pages for this chapter are currently synchronizing.');
       }
@@ -670,7 +716,12 @@ export default function MangaReader({
     const newSourceUrl = getChapterSourceUrl(mangaId, targetChapterId, targetChapterNumber, mangaTitle);
     setChapterSourceUrl(newSourceUrl);
 
-    fetchChapterPages(targetChapterId, mangaId, targetChapterNumber, mangaTitle)
+    const prefetchedJump = prefetchedChaptersRef.current.get(String(targetChapterId));
+    if (prefetchedJump) {
+      prefetchedChaptersRef.current.delete(String(targetChapterId));
+    }
+
+    (prefetchedJump ? Promise.resolve(prefetchedJump) : fetchChapterPages(targetChapterId, mangaId, targetChapterNumber, mangaTitle))
       .then((data) => {
         if (!isMountedRef.current || reqSeq !== chapterLoadSeqRef.current) return;
         if (data?.sourceUrl) {
@@ -1143,6 +1194,17 @@ export default function MangaReader({
         onClose={() => setShowHelpModal(false)}
       />
 
+      {/* Warm Eye-Care Overlay */}
+      {(settings.warmTint ?? 0) > 0 && (
+        <div
+          className="pointer-events-none fixed inset-0 z-[55] transition-opacity duration-200"
+          style={{
+            backgroundColor: `rgba(255, 168, 64, ${Math.min(0.4, (settings.warmTint ?? 0) / 100)})`,
+            mixBlendMode: 'multiply',
+          }}
+        />
+      )}
+
       {/* Scrollable Canvas for Manga Pages */}
       <div 
         ref={containerRef}
@@ -1160,7 +1222,14 @@ export default function MangaReader({
           filter: `brightness(${settings.brightness ?? 100}%)`
         }}
       >
-        <main className="min-h-screen pt-4 sm:pt-6 pb-36 sm:pb-40 w-full flex flex-col items-center justify-start">
+        <main
+          className="min-h-screen pt-4 sm:pt-6 pb-36 sm:pb-40 w-full flex flex-col items-center justify-start origin-top transition-transform duration-200"
+          style={
+            (settings.zoomScale ?? 1) > 1
+              ? { transform: `scale(${settings.zoomScale})`, width: `${100 / settings.zoomScale}%`, marginInline: 'auto' }
+              : undefined
+          }
+        >
           {newChapterAlert && (
             <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 text-white px-4 py-2.5 rounded-2xl shadow-2xl flex items-center gap-3 border border-emerald-400/40 animate-in fade-in slide-in-from-top-4 select-none">
               <Sparkles className="w-4 h-4 text-emerald-200 animate-pulse" />

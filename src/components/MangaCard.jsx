@@ -37,11 +37,14 @@ function MangaCard({
   }
   const originalTitle = cleanTitle(manga.title);
 
-  // Calculate visual reading progress
+  // Calculate visual reading progress & unread count
   const totalCh = parseFloat(manga.latestChapter || manga.totalChapters || 0);
   const currentCh = parseFloat(lastReadChapter || 0);
   const progressPct = totalCh > 0 && currentCh > 0 
     ? Math.min(100, Math.round((currentCh / totalCh) * 100)) 
+    : 0;
+  const unreadDelta = totalCh > 0 && currentCh > 0 && totalCh > currentCh
+    ? Math.max(1, Math.floor(totalCh - currentCh))
     : 0;
 
   return (
@@ -57,7 +60,7 @@ function MangaCard({
           onSelect(manga.id, manga.coverUrl, manga);
         }
       }}
-      className="group relative flex flex-col bg-[#0b0e18] hover:bg-[#121626] rounded-xl overflow-hidden border border-white/[0.08] hover:border-rose-500/50 transition-all duration-300 hover:shadow-2xl hover:shadow-black/80 hover:-translate-y-1.5 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+      className="group relative flex flex-col bg-[#0b0e18] hover:bg-[#121626] rounded-xl overflow-hidden border border-white/[0.08] hover:border-amber-400/50 transition-all duration-300 hover:shadow-2xl hover:shadow-black/80 hover:-translate-y-1.5 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
     >
       {/* 21st.dev Ambient Radial Spotlight on Hover */}
       <div 
@@ -249,7 +252,11 @@ function MangaCard({
 
         <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400">
           <div className="flex items-center gap-1.5 truncate max-w-[140px]">
-            {manga.latestChapter ? (
+            {unreadDelta > 0 ? (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[10px] text-amber-300 font-bold truncate flex items-center gap-1" title={`${unreadDelta} unread chapter(s)`}>
+                +{unreadDelta} new
+              </span>
+            ) : manga.latestChapter ? (
               <span className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-white/[0.08] text-[10px] text-slate-200 font-medium truncate flex items-center gap-1" title={`Latest: Chapter ${manga.latestChapter}`}>
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0" />
                 Ch. {manga.latestChapter}
