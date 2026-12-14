@@ -37,8 +37,8 @@ export function sendBrowserNotification(title, body, iconUrl, onClickUrl = null)
   try {
     const notif = new Notification(title, {
       body,
-      icon: iconUrl || '/favicon.ico',
-      badge: '/favicon.ico',
+      icon: iconUrl || './logo.png',
+      badge: './logo.png',
       silent: false,
     });
 
